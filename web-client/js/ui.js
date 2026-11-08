@@ -13,6 +13,7 @@ const UI = {
   init() {
     if (typeof ChromeLayout !== 'undefined') ChromeLayout.init();
     this.setupResolutionModal();
+    this.setupMediaActivitySettings();
     this.setupControlButtons();
   },
   
@@ -31,6 +32,81 @@ const UI = {
         }
       });
     }
+  },
+
+  setupMediaActivitySettings() {
+    const openBtn = document.getElementById('mediaActivitySettingsBtn');
+    const modal = document.getElementById('mediaActivitySettingsModal');
+    const visibleInput = document.getElementById('visibleIdleMinutes');
+    const hiddenInput = document.getElementById('hiddenPauseMinutes');
+    const status = document.getElementById('mediaActivitySettingsStatus');
+    const applyBtn = document.getElementById('applyMediaActivitySettings');
+    const resetBtn = document.getElementById('resetMediaActivitySettings');
+    const closeBtn = document.getElementById('closeMediaActivitySettings');
+    const title = document.getElementById('mediaActivitySettingsTitle');
+    if (!openBtn || !modal || !visibleInput || !hiddenInput || !applyBtn || !resetBtn || !closeBtn) return;
+    if (openBtn.dataset.boundUi) return;
+    openBtn.dataset.boundUi = '1';
+
+    const setOpen = (open) => {
+      modal.hidden = !open;
+      modal.classList.toggle('hidden', !open);
+      modal.setAttribute('aria-hidden', String(!open));
+      if (open) title?.focus?.();
+      if (typeof WebRTC !== 'undefined') WebRTC.syncChromeCapabilities?.();
+    };
+
+    const readSettings = () => {
+      const settings = typeof WebRTC !== 'undefined' && typeof WebRTC.getMediaActivitySettings === 'function'
+        ? WebRTC.getMediaActivitySettings()
+        : { visibleIdleMs: 30 * 60 * 1000, hiddenPauseMs: 5 * 60 * 1000 };
+      visibleInput.value = String(Math.round(Number(settings.visibleIdleMs || 0) / 60000));
+      hiddenInput.value = String(Math.round(Number(settings.hiddenPauseMs || 0) / 60000));
+    };
+
+    const setStatus = (message = '') => {
+      if (status) status.textContent = message;
+    };
+
+    const parseMinutes = (input) => {
+      const value = Number(input.value);
+      if (!Number.isInteger(value) || value < 0 || value > 1440) return null;
+      return value;
+    };
+
+    openBtn.addEventListener('click', () => {
+      readSettings();
+      setStatus('');
+      if (typeof ChromeLayout !== 'undefined') ChromeLayout.toggleMoreMenu?.(false);
+      setOpen(true);
+    });
+    closeBtn.addEventListener('click', () => setOpen(false));
+    modal.addEventListener('click', (event) => {
+      if (event.target === modal) setOpen(false);
+    });
+    resetBtn.addEventListener('click', () => {
+      const defaults = typeof RuntimeConfig !== 'undefined'
+        ? RuntimeConfig.DEFAULT_MEDIA_ACTIVITY_SETTINGS
+        : { visibleIdleMs: 30 * 60 * 1000, hiddenPauseMs: 5 * 60 * 1000 };
+      visibleInput.value = String(Math.round(defaults.visibleIdleMs / 60000));
+      hiddenInput.value = String(Math.round(defaults.hiddenPauseMs / 60000));
+      setStatus('已填入默认值，点击保存后生效');
+    });
+    applyBtn.addEventListener('click', () => {
+      const visibleMinutes = parseMinutes(visibleInput);
+      const hiddenMinutes = parseMinutes(hiddenInput);
+      if (visibleMinutes === null || hiddenMinutes === null) {
+        setStatus('请输入 0 到 1440 之间的整数分钟');
+        return;
+      }
+      if (typeof WebRTC !== 'undefined' && typeof WebRTC.setMediaActivitySettings === 'function') {
+        WebRTC.setMediaActivitySettings({
+          visibleIdleMs: visibleMinutes * 60000,
+          hiddenPauseMs: hiddenMinutes * 60000,
+        });
+      }
+      setStatus('已保存，新的计时从当前活动或下一次页面隐藏开始计算');
+    });
   },
   
   setupControlButtons() {

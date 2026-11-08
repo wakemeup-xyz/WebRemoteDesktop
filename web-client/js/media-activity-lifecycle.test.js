@@ -125,7 +125,7 @@ test('stops idempotently by clearing pending work and removing listeners', () =>
   const { documentLike, windowLike, timers, reasons, lifecycle } = createLifecycle();
   lifecycle.start();
   lifecycle.start();
-  assert.equal(documentLike.listenerCount(), 1);
+  assert.equal(documentLike.listenerCount(), 9);
   assert.equal(windowLike.listenerCount(), 2);
 
   documentLike.hidden = true;
@@ -149,4 +149,55 @@ test('exposes the lifecycle object directly on the browser global', () => {
   vm.runInNewContext(source, { window: browserGlobal, globalThis: browserGlobal });
 
   assert.equal(typeof browserGlobal.MediaActivityLifecycle.create, 'function');
+});
+
+test('sets user-idle after the configured visible delay and activity resumes the timer', () => {
+  const { documentLike, timers, reasons, lifecycle } = createLifecycle({
+    idleDelayMs: 1000,
+    sessionActive: true,
+  });
+  lifecycle.start();
+
+  assert.equal(timers.runOnly(), 1000);
+  assert.deepEqual(reasons, [['user-idle', true]]);
+
+  documentLike.dispatch('pointerdown');
+  assert.deepEqual(reasons, [['user-idle', true], ['user-idle', false]]);
+  assert.equal(timers.runOnly(), 1000);
+  assert.deepEqual(reasons, [['user-idle', true], ['user-idle', false], ['user-idle', true]]);
+});
+
+test('visible activity does not interfere with hidden pause and hidden delay can be disabled', () => {
+  const { documentLike, timers, reasons, lifecycle } = createLifecycle({
+    idleDelayMs: 1000,
+    hiddenDelayMs: 200,
+    sessionActive: true,
+  });
+  lifecycle.start();
+  documentLike.hidden = true;
+  documentLike.dispatch('visibilitychange');
+  assert.equal(timers.runOnly(), 200);
+  assert.deepEqual(reasons, [['page-hidden', true]]);
+
+  lifecycle.setHiddenDelayMs(0);
+  assert.deepEqual(reasons, [['page-hidden', true], ['page-hidden', false]]);
+  documentLike.hidden = false;
+  documentLike.dispatch('visibilitychange');
+  assert.equal(timers.count(), 1);
+  assert.deepEqual(reasons, [['page-hidden', true], ['page-hidden', false], ['page-hidden', false]]);
+});
+
+test('session activity gate prevents idle timers before media is connected', () => {
+  const { timers, reasons, lifecycle } = createLifecycle({
+    idleDelayMs: 1000,
+    sessionActive: false,
+  });
+  lifecycle.start();
+  assert.equal(timers.count(), 0);
+  lifecycle.setSessionActive(true);
+  assert.equal(timers.count(), 1);
+  timers.runOnly();
+  assert.deepEqual(reasons, [['user-idle', true]]);
+  lifecycle.setSessionActive(false);
+  assert.deepEqual(reasons, [['user-idle', true], ['user-idle', false]]);
 });

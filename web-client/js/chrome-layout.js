@@ -759,9 +759,9 @@ const ChromeLayout = {
       canOpenPortSearch: !terminalActive && ['disconnected', 'media-stalled'].includes(phase)
         && active && !transitioning && !paused,
       canToggleControls: !terminalActive && controlPhase,
-      // A disconnected attempt still needs a secondary recovery surface for
-      // network mode, port search, and diagnostics; idle remains CTA-only.
-      canOpenMore: !terminalActive && (controlPhase || phase === 'disconnected'),
+      // Keep the More surface available on the idle page so browser-local
+      // media settings can be changed before the first connection.
+      canOpenMore: !terminalActive && (controlPhase || phase === 'disconnected' || phase === 'idle'),
       controlPhase,
       mediaReady,
       terminalActive,

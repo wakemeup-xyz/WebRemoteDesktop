@@ -51,3 +51,35 @@ test('RuntimeConfig falls back to localStorage then current origin', () => {
   storage.delete('wrdApiBase');
   assert.equal(RuntimeConfig.getApiBase(), 'http://localhost:5173');
 });
+
+test('RuntimeConfig uses default media activity thresholds and persists normalized settings', () => {
+  const { RuntimeConfig, storage } = loadRuntimeConfig();
+
+  assert.deepEqual({ ...RuntimeConfig.getMediaActivitySettings() }, {
+    visibleIdleMs: 30 * 60 * 1000,
+    hiddenPauseMs: 5 * 60 * 1000,
+  });
+  const settings = RuntimeConfig.setMediaActivitySettings({
+    visibleIdleMs: 90 * 60 * 1000 + 500,
+    hiddenPauseMs: 0,
+  });
+  assert.deepEqual({ ...settings }, {
+    visibleIdleMs: 90 * 60 * 1000 + 500,
+    hiddenPauseMs: 0,
+  });
+  assert.deepEqual({ ...RuntimeConfig.getMediaActivitySettings() }, { ...settings });
+  assert.equal(storage.get('wrdMediaActivitySettings'), JSON.stringify(settings));
+});
+
+test('RuntimeConfig clamps invalid and oversized media activity values', () => {
+  const { RuntimeConfig, storage } = loadRuntimeConfig();
+  storage.set('wrdMediaActivitySettings', JSON.stringify({
+    visibleIdleMs: -1,
+    hiddenPauseMs: 48 * 60 * 60 * 1000 + 1,
+  }));
+
+  assert.deepEqual({ ...RuntimeConfig.getMediaActivitySettings() }, {
+    visibleIdleMs: 30 * 60 * 1000,
+    hiddenPauseMs: 24 * 60 * 60 * 1000,
+  });
+});

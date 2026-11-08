@@ -4,6 +4,7 @@ const ALLOWED_STATES = new Set(['active', 'suspended']);
 const ALLOWED_REASONS = new Set([
   'manual-pause',
   'terminal-active',
+  'user-idle',
   'page-hidden',
   'page-hide',
 ]);

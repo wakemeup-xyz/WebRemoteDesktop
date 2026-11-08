@@ -148,6 +148,9 @@
         <button id="resolutionBtn" class="control-btn secondary-control" data-more-group="display" data-core-control aria-label="分辨率设置">
           分辨率设置
         </button>
+        <button id="mediaActivitySettingsBtn" class="control-btn secondary-control" data-more-group="display" aria-label="媒体空闲设置">
+          媒体空闲
+        </button>
         <button id="fullscreenBtn" class="control-btn primary-control" data-primary-action data-core-control aria-label="全屏" aria-pressed="false">
           全屏
         </button>
@@ -313,6 +316,35 @@
         <button id="testTurnBtn" class="modal-btn" type="button">测试 TURN</button>
         <button id="applyNetworkMode" class="modal-btn primary" type="button">应用并重连</button>
         <button id="closeNetworkMode" class="modal-btn" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="mediaActivitySettingsModal" class="modal hidden" hidden role="dialog" aria-modal="true" aria-labelledby="mediaActivitySettingsTitle">
+    <div class="modal-content media-activity-settings-modal">
+      <h3 id="mediaActivitySettingsTitle" tabindex="-1">媒体空闲设置</h3>
+      <p id="mediaActivitySettingsHint" class="media-activity-settings-hint">
+        达到阈值后只暂停桌面画面采集、编码和发送；信令、控制租约和 Terminal 保持连接。输入 0 表示关闭该自动暂停条件。
+      </p>
+      <label class="media-activity-setting-row" for="visibleIdleMinutes">
+        <span>
+          <strong>页面可见但无鼠标/键盘操作</strong>
+          <small>默认 30 分钟</small>
+        </span>
+        <input id="visibleIdleMinutes" type="number" min="0" max="1440" step="1" inputmode="numeric" aria-describedby="mediaActivitySettingsHint">
+      </label>
+      <label class="media-activity-setting-row" for="hiddenPauseMinutes">
+        <span>
+          <strong>页面隐藏后暂停</strong>
+          <small>默认 5 分钟</small>
+        </span>
+        <input id="hiddenPauseMinutes" type="number" min="0" max="1440" step="1" inputmode="numeric" aria-describedby="mediaActivitySettingsHint">
+      </label>
+      <p id="mediaActivitySettingsStatus" class="media-activity-settings-status" role="status" aria-live="polite"></p>
+      <div class="media-activity-settings-actions">
+        <button id="resetMediaActivitySettings" class="modal-btn" type="button">恢复默认</button>
+        <button id="applyMediaActivitySettings" class="modal-btn primary" type="button">保存</button>
+        <button id="closeMediaActivitySettings" class="modal-btn" type="button">取消</button>
       </div>
     </div>
   </div>

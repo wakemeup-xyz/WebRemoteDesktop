@@ -338,7 +338,7 @@ http://127.0.0.1:8080
 - 多个浏览器可同时附着到同一个共享会话；任一浏览器输入都会立即作用到同一个 shell
 - 关闭当前 Terminal 标签页或整个 Viewer 页面，只会让该浏览器断开附着，不会 kill 底层 PTY；会话会持续到显式关闭或服务重启
 - Viewer 的 `断开连接` 按钮和网络模式切换只影响远程桌面 / WebRTC 路径，不会关闭共享 Terminal 会话
-- 切换到 Terminal 或手动暂停会立即停止远程桌面 capture、编码和视频 payload；页面进入后台必须持续 **5 分钟（300s）** 才停止采集。暂停时信令、ICE、DataChannel、Terminal Socket 和共享 PTY 保持连接
+- 切换到 Terminal 或手动暂停会立即停止远程桌面 capture、编码和视频 payload；页面进入后台默认持续 **5 分钟（300s）** 才停止采集，页面可见但没有鼠标/键盘/触控活动默认 **30 分钟** 后也会暂停。Viewer 的“媒体空闲”设置可分别调整两个阈值，输入 `0` 可关闭对应自动暂停。暂停时信令、ICE、DataChannel、Terminal Socket 和共享 PTY 保持连接
 - 窗口失焦或页面隐藏时，若桌面输入 DataChannel 为 `open` 则发送 keyboard reset；若 DataChannel 已关闭/不可用则 park 本地输入状态，避免把短暂失焦变成无法恢复的 reset barrier。恢复只接受当前 lease/connection attempt 所拥有的 mouse 与 keyboard reset 正向 ACK
 - presenter 断开时 UI 显示「控制权正在复位」，输入冻结直到 reset ack；非 presenter detach 只离开观察。Socket 断线显示「正在重新附着」。恢复状态会明确显示等待确认或失败；失败不会自动重放/清空未发草稿，用户可点击固定的重试/草稿入口，在重新确认远端状态后显式继续
 - 已附着的 Terminal session 被再次激活时不会无条件抢 presenter；presenter 更新已与 attach 事件拆分。真实双浏览器交接仍需独立验收。运行时 session/presenter/attach/lifecycle 真相由 `TerminalPanel` 持有，`createTerminalSessionFsm` 仅作为确定性测试 seam，不是生产状态 owner

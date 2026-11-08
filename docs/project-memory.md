@@ -41,8 +41,8 @@ This file captures long-lived project knowledge migrated from Claude memory file
 - In repo terminology, `restart services` means local `signal-server` / Host only; it must not be implemented as a tunnel restart while the current quick tunnel is still alive.
 ## Media Suspension
 
-- Intentional media suspend reasons: `manual-pause`, `terminal-active`, `page-hidden`, `page-hide`.
-- Viewer `page-hidden` delay is **30s** (`WebRTC.PAGE_HIDDEN_SUSPEND_DELAY_MS`), not the original 750ms lifecycle default — remote-desktop alt-tab must not black the session within seconds of connect.
+- Intentional media suspend reasons: `manual-pause`, `terminal-active`, `user-idle`, `page-hidden`, `page-hide`.
+- Viewer defaults are **30 minutes** for visible-page user idle and **5 minutes** for sustained page hidden; both are configurable in the frontend “媒体空闲” settings, and `0` disables the corresponding automatic pause. The lifecycle module's 750ms value remains only a standalone fallback, not the production default.
 - On PC connected, control grant, and visibility restore, Viewer calls `ensureMediaActiveIfVisible()` to clear stale hide reasons and re-assert active media while the tab is visible.
 - Host `host_media_suspended` logs include `reasons[]` for diagnosis.
 - A public origin does not determine the media path. Without TURN, `auto` and `stun` remain Strict STUN; recovery exhaustion must fail explicitly, and only the user may manually select JPEG tunnel fallback.

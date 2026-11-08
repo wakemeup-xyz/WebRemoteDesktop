@@ -399,7 +399,7 @@ test('capability matrix gates actions by connection phase', () => {
       canOpenResolution: ['connected', 'media-stalled'].includes(phase),
       canOpenTerminal: ['connected', 'media-stalled'].includes(phase),
       canOpenDiagnostics: ['connected', 'media-stalled', 'disconnected'].includes(phase),
-      canOpenMore: ['connected', 'media-stalled', 'disconnected'].includes(phase),
+    canOpenMore: ['idle', 'connected', 'media-stalled', 'disconnected'].includes(phase),
       canToggleControls: ['connected', 'media-stalled'].includes(phase),
       controlPhase: ['connected', 'media-stalled'].includes(phase),
       mediaReady: phase === 'connected',

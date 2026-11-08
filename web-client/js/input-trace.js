@@ -60,7 +60,7 @@
     'control-lost', 'disconnect', 'unbind', 'validate-reentry', 'map-reentry', 'nested-reset',
     'outer-reset', 'test-reset', 'input-recovery-timeout', 'down-ack-timeout', 'up-ack-timeout',
     'connection-attempt-changed',
-    'datachannel-open', 'datachannel-close', 'datachannel-error', 'manual-pause', 'page-hidden',
+    'datachannel-open', 'datachannel-close', 'datachannel-error', 'manual-pause', 'user-idle', 'page-hidden',
     'surface-ack-timeout',
   ]);
   const HEX_HASH = /^[0-9a-f]{16}$/;

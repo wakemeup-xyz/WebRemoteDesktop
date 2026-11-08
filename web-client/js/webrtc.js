@@ -493,6 +493,7 @@ const WebRTC = {
   recommendationState: null,
   useRelayFallback: false,
   tunnelRelayActive: false,
+  mediaActivitySettings: null,
   tunnelFrameCount: 0,
   tunnelStartedAt: 0,
   tunnelLastObjectUrl: '',
@@ -665,6 +666,63 @@ const WebRTC = {
   // suspended capture ~2s after connect and left Host at FPS=0 while ICE stayed up
   // ("can't connect"). Keep intentional suspend, but require a sustained hide.
   PAGE_HIDDEN_SUSPEND_DELAY_MS: 300000,
+  VISIBLE_IDLE_TIMEOUT_MS: 30 * 60 * 1000,
+
+  getMediaActivitySettings() {
+    const fallback = {
+      visibleIdleMs: this.VISIBLE_IDLE_TIMEOUT_MS,
+      hiddenPauseMs: this.PAGE_HIDDEN_SUSPEND_DELAY_MS,
+    };
+    const runtimeConfig = typeof RuntimeConfig !== 'undefined' ? RuntimeConfig : null;
+    if (!runtimeConfig || typeof runtimeConfig.getMediaActivitySettings !== 'function') {
+      return { ...fallback };
+    }
+    try {
+      return runtimeConfig.getMediaActivitySettings();
+    } catch (_error) {
+      return { ...fallback };
+    }
+  },
+
+  setMediaActivitySettings(settings = {}) {
+    const runtimeConfig = typeof RuntimeConfig !== 'undefined' ? RuntimeConfig : null;
+    let normalized;
+    try {
+      const current = this.mediaActivitySettings || this.getMediaActivitySettings();
+      normalized = runtimeConfig?.setMediaActivitySettings
+        ? runtimeConfig.setMediaActivitySettings(settings)
+        : {
+          visibleIdleMs: Math.min(24 * 60 * 60 * 1000,
+            Math.max(0, Math.floor(Number(settings.visibleIdleMs ?? current.visibleIdleMs) || 0))),
+          hiddenPauseMs: Math.min(24 * 60 * 60 * 1000,
+            Math.max(0, Math.floor(Number(settings.hiddenPauseMs ?? current.hiddenPauseMs) || 0))),
+        };
+    } catch (_error) {
+      normalized = this.getMediaActivitySettings();
+    }
+    this.mediaActivitySettings = { ...normalized };
+    this.initializeMediaActivity();
+    this.mediaActivityLifecycle?.setIdleDelayMs?.(this.mediaActivitySettings.visibleIdleMs);
+    this.mediaActivityLifecycle?.setHiddenDelayMs?.(this.mediaActivitySettings.hiddenPauseMs);
+    return { ...this.mediaActivitySettings };
+  },
+
+  mediaPauseReason(snapshot = this.getMediaActivitySnapshot()) {
+    const reasons = Array.isArray(snapshot?.reasons) ? snapshot.reasons : [];
+    if (reasons.includes('terminal-active')) return 'terminal-active';
+    if (reasons.includes('user-idle')) return 'user-idle';
+    if (reasons.includes('page-hidden') || reasons.includes('page-hide')) return 'page-hidden';
+    if (reasons.includes('manual-pause')) return 'manual-pause';
+    return null;
+  },
+
+  mediaPauseStatus(snapshot = this.getMediaActivitySnapshot()) {
+    const reason = this.mediaPauseReason(snapshot);
+    return reason === 'terminal-active' ? 'media-paused-terminal'
+      : reason === 'user-idle' ? 'media-paused-idle'
+        : reason === 'page-hidden' ? 'media-paused-hidden'
+          : reason === 'manual-pause' ? 'media-paused-manual' : null;
+  },
 
   initializeMediaActivity() {
     if (this.mediaActivityController) {
@@ -678,10 +736,13 @@ const WebRTC = {
     this.mediaActivityController = MediaActivityController.create({
       onChange: (snapshot) => this.applyMediaActivity(snapshot),
     });
+    this.mediaActivitySettings = this.mediaActivitySettings || this.getMediaActivitySettings();
     if (typeof MediaActivityLifecycle !== 'undefined') {
       this.mediaActivityLifecycle = MediaActivityLifecycle.create({
         setReason: (reason, enabled) => this.setMediaActivityReason(reason, enabled),
-        hiddenDelayMs: this.PAGE_HIDDEN_SUSPEND_DELAY_MS,
+        hiddenDelayMs: this.mediaActivitySettings.hiddenPauseMs,
+        idleDelayMs: this.mediaActivitySettings.visibleIdleMs,
+        sessionActive: false,
       });
       this.mediaActivityLifecycle.start();
     }
@@ -868,8 +929,9 @@ const WebRTC = {
     // arrive while the Terminal owns the workspace.
     this.syncChromeCapabilities();
     if (this.uiPhase !== 'disconnected' && this.uiPhase !== 'signaling') {
-      if (this._mediaIntent.reasons.includes('terminal-active')) {
-        updateConnectionStatus('media-paused-terminal');
+      const pauseStatus = this.mediaPauseStatus(this._mediaIntent);
+      if (pauseStatus) {
+        updateConnectionStatus(pauseStatus);
       } else if (this.uiPhase) {
         updateConnectionStatus(this.uiPhase);
       }
@@ -1375,7 +1437,7 @@ const WebRTC = {
     const states = new Set(['active', 'inactive', 'uncertain', 'pending', 'paused', 'resumed', 'ready', 'blocked']);
     const reasons = new Set([
       'attempt-changed', 'datachannel-available', 'datachannel-unavailable', 'transport-change',
-      'recovery-timeout', 'manual', 'manual-pause', 'page-hidden', 'resume', 'reacquire-required',
+      'recovery-timeout', 'manual', 'manual-pause', 'user-idle', 'page-hidden', 'resume', 'reacquire-required',
     ]);
     const sources = new Set(['lifecycle', 'transport', 'recovery', 'manual', 'auto', 'user']);
     const transports = new Set(['datachannel', 'socket', 'none']);
@@ -1928,6 +1990,9 @@ const WebRTC = {
     }
     const previous = this.uiPhase;
     this.uiPhase = phase;
+    this.mediaActivityLifecycle?.setSessionActive?.(
+      ['media-pending', 'connected', 'media-stalled'].includes(phase),
+    );
     const session = this.ensureDesktopSessionState();
     if (session) {
       if (phase === 'media-pending') session.applyMedia({ attemptId: this.currentConnectionAttemptId, state: 'pending' });
@@ -1951,9 +2016,9 @@ const WebRTC = {
     }
     const sessionPhase = session ? this.getDesktopSessionSnapshot().phase : phase;
     this.syncChromeCapabilities();
-    const terminalPaused = this.getMediaActivitySnapshot()?.reasons?.includes?.('terminal-active');
-    if (terminalPaused && sessionPhase !== 'signaling' && sessionPhase !== 'disconnected') {
-      updateConnectionStatus('media-paused-terminal');
+    const pauseStatus = this.mediaPauseStatus();
+    if (pauseStatus && sessionPhase !== 'signaling' && sessionPhase !== 'disconnected') {
+      updateConnectionStatus(pauseStatus);
     } else if (sessionPhase === 'signaling') {
       updateConnectionStatus('connecting');
     } else {
@@ -2033,7 +2098,7 @@ const WebRTC = {
       terminalActive,
       mediaActivityReasons: Array.isArray(mediaActivity?.reasons)
         ? mediaActivity.reasons.slice(0, 8) : [],
-      mediaPausedReason: terminalActive ? 'terminal-active' : null,
+      mediaPausedReason: this.mediaPauseReason(mediaActivity),
     };
   },
 
@@ -8146,6 +8211,9 @@ function updateConnectionStatus(status) {
     'media-pending': '正在出画',
     connected: '已连接',
     'media-paused-terminal': 'Terminal 已暂停',
+    'media-paused-idle': '空闲已暂停',
+    'media-paused-hidden': '页面隐藏，媒体暂停',
+    'media-paused-manual': '已暂停',
     'media-stalled': '画面卡顿',
     disconnected: '已断开',
   };

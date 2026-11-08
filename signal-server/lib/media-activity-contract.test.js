@@ -27,6 +27,12 @@ test('accepts versioned media-activity request shape', () => {
   assert.deepEqual(result.value, valid());
 });
 
+test('accepts the frontend user-idle suspension reason', () => {
+  const result = validateMediaActivityRequest(valid({ reasons: ['user-idle'] }));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.reasons, ['user-idle']);
+});
+
 test('rejects unknown schema, invalid state, reasons, and missing fields', () => {
   assert.equal(validateMediaActivityRequest(valid({ schemaVersion: 2 })).code, 'INVALID_SCHEMA_VERSION');
   assert.equal(validateMediaActivityRequest(valid({ state: 'paused' })).code, 'INVALID_STATE');

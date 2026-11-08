@@ -31,13 +31,14 @@ test('suspends media for recognized reasons in deterministic order', () => {
   controller.setReason('page-hide', true);
   controller.setReason('manual-pause', true);
   controller.setReason('terminal-active', true);
+  controller.setReason('user-idle', true);
   controller.setReason('page-hidden', true);
 
   assert.equal(controller.hasReason('terminal-active'), true);
   assert.deepEqual(controller.snapshot(), {
     state: 'suspended',
-    reasons: ['manual-pause', 'terminal-active', 'page-hidden', 'page-hide'],
-    generation: 4,
+    reasons: ['manual-pause', 'terminal-active', 'user-idle', 'page-hidden', 'page-hide'],
+    generation: 5,
   });
 });
 

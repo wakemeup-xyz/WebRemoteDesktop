@@ -552,7 +552,7 @@ echo exit=$?
 - presenter 断开时 UI 显示「控制权正在复位」，输入冻结直到 reset ack；非 presenter detach 只离开观察，已附着会话再次激活不会无条件抢 presenter，presenter 更新已与 attach 事件拆分。真实双浏览器交接仍需独立验收
 - Terminal Socket 断线时 UI 显示「正在重新附着」；在真实单/双浏览器验收完成前，不将自动恢复承诺为已交付能力
 - `TerminalPanel` 持有 session、presenter、attach 与生命周期运行时状态；`createTerminalSessionFsm` 仅是确定性测试 seam，不是生产状态 owner
-- 页面进入后台须持续 **5 分钟（300s）** 才暂停桌面 capture；切换 Terminal 或手动暂停仍可立即暂停。窗口失焦/页面隐藏时，桌面输入 DataChannel 为 `open` 则 reset，已关闭/不可用则 park 本地输入状态
+- 页面进入后台默认须持续 **5 分钟（300s）** 才暂停桌面 capture；页面可见但无鼠标/键盘/触控活动默认 **30 分钟** 后暂停。Viewer 的“媒体空闲”设置可分别调整两个阈值，输入 `0` 可关闭对应自动暂停。切换 Terminal 或手动暂停仍可立即暂停。窗口失焦/页面隐藏时，桌面输入 DataChannel 为 `open` 则 reset，已关闭/不可用则 park 本地输入状态
 - Viewer 的 `断开连接` 按钮以及网络模式切换只影响远程桌面链路，不会关闭 Terminal 会话
 - `signal-server` / Host 重启通常会保留当前 tunnel 地址，但共享 Terminal 会话在内存中维护，因此会随服务重启结束
 - Terminal 失败应直接报错并上送诊断日志，不要自动退回媒体 tunnel 或 TURN

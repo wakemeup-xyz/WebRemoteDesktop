@@ -2,6 +2,7 @@
   const REASON_ORDER = [
     'manual-pause',
     'terminal-active',
+    'user-idle',
     'page-hidden',
     'page-hide',
   ];
