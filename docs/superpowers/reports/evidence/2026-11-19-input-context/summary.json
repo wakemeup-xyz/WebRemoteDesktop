@@ -1,0 +1,213 @@
+{
+  "analysisWindow": {
+    "timezone": "Asia/Shanghai",
+    "startUTC": "2026-11-17T07:19:00.000Z",
+    "endUTC": "2026-11-19T07:20:31.358Z",
+    "startLocal": "2026-11-17 15:19:00",
+    "endLocal": "2026-11-19 15:20:31.358",
+    "durationNote": "48 hours 1 minute 31 seconds, fixed at initial log read. Later events are excluded."
+  },
+  "sources": {
+    "signal": {
+      "path": "/tmp/signal-server.log",
+      "coverageStartUTC": "2026-11-03T06:04:49.617Z",
+      "coverageEndAtSnapshotUTC": "2026-11-19T07:20:31.358Z",
+      "recordParsing": "Node inspect blocks selected by ts; plain text Engine heartbeat rows parsed separately"
+    },
+    "host": [
+      {
+        "file": "back-debug.log",
+        "firstStructuredUTC": "2026-11-19T05:33:32.270037+00:00",
+        "lastStructuredUTCAtCutoff": "2026-11-19T07:20:30.492665+00:00"
+      },
+      {
+        "file": "back-debug.log.1",
+        "firstStructuredUTC": "2026-11-19T03:09:52.306278+00:00",
+        "lastStructuredUTCAtCutoff": "2026-11-19T05:33:26.284514+00:00"
+      },
+      {
+        "file": "back-debug.log.2",
+        "firstStructuredUTC": "2026-11-18T21:26:13.345662+00:00",
+        "lastStructuredUTCAtCutoff": "2026-11-19T03:09:46.312386+00:00"
+      },
+      {
+        "file": "back-debug.log.3",
+        "firstStructuredUTC": "2026-11-18T17:55:45.645761+00:00",
+        "lastStructuredUTCAtCutoff": "2026-11-18T21:26:08.345165+00:00"
+      }
+    ],
+    "durableSummary": [
+      {
+        "file": "2026-11-17.ndjson",
+        "rows": 30,
+        "firstReceivedUTC": "2026-11-17T09:47:38.897Z",
+        "lastReceivedUTC": "2026-11-17T11:03:56.910Z"
+      },
+      {
+        "file": "2026-11-18.ndjson",
+        "rows": 33,
+        "firstReceivedUTC": "2026-11-18T09:45:44.326Z",
+        "lastReceivedUTC": "2026-11-18T23:55:50.369Z"
+      },
+      {
+        "file": "2026-11-19.ndjson",
+        "rows": 25,
+        "firstReceivedUTC": "2026-11-19T00:42:04.500Z",
+        "lastReceivedUTC": "2026-11-19T07:16:25.895Z"
+      }
+    ],
+    "raw": {
+      "retainedFiles": 47,
+      "runtimeFiles": 30,
+      "scopeEndedFiles": 17,
+      "filesWithGateState": 24,
+      "selectionNote": "Bounded retention leaves only latest raw detail; summary survives raw eviction.",
+      "retainedAtSnapshotTotalFiles": 50,
+      "note": "47 files have receipt timestamps inside the fixed window, consisting of 30 runtime and 17 scope-ended; 3 other files are outside this filter."
+    }
+  },
+  "signal": {
+    "socketDisconnects": 65,
+    "disconnectReasons": {
+      "ping timeout": 36,
+      "transport close": 24,
+      "server namespace disconnect": 5
+    },
+    "leaseExpiredTransitions": 59,
+    "allControlTransitions": 67,
+    "resetCompletedTransitions": 67,
+    "rebindConfirmed": 24,
+    "rebindFailed": 0,
+    "controlGrantRetries": 62,
+    "resetAcks": {
+      "total": 87,
+      "applied": 87,
+      "keyboard": 78,
+      "mouse": 9,
+      "signalForwardToHostAckMs": {
+        "min": 2.33,
+        "p50": 5.851,
+        "p95": 28.764,
+        "max": 53.14
+      }
+    },
+    "heartbeatObservationRows": 194,
+    "acceptedSeqEqualsAckEnqueuedSeqRows": 194,
+    "acceptedCountEqualsAckEnqueuedCountRows": 194,
+    "note": "Heartbeat summaries are cumulative per scope and sometimes repeated. Do not sum their counters. ackEnqueued means server callback enqueued, not Viewer received."
+  },
+  "engine": {
+    "rows": 1604,
+    "closeRows": 65,
+    "closeReasons": {
+      "ping": 36,
+      "transport-close": 24,
+      "forced": 4,
+      "server-disconnect": 1
+    },
+    "pingCloseNodeWindowMaxMs": {
+      "count": 36,
+      "min": 0,
+      "p50": 2,
+      "p95": 36,
+      "max": 193
+    },
+    "note": "Server ping flush proves handing to the transport boundary only. It cannot distinguish tunnel/network/Viewer processing loss."
+  },
+  "hostSampleStats": {
+    "lagLastMs": {
+      "count": 8663,
+      "p50": 1.343,
+      "p95": 6.326,
+      "max": 156.753
+    },
+    "schedulerLoadRatio": {
+      "count": 8663,
+      "p50": 0.269,
+      "p95": 1.396,
+      "max": 30.152
+    },
+    "note": "Low-rate samples and overlapping 60s maxima do not establish a full latency distribution or unique CPU cause."
+  },
+  "diagnostics": {
+    "summaryReceivedRows": 88,
+    "summaryCapturedWithinWindow": 81,
+    "oldCapturedRowsDelayedIntoWindow": 7,
+    "deliveryUncertainStates": [
+      {
+        "hasLease": false,
+        "isActive": false,
+        "deliveryUncertain": true,
+        "count": 24
+      }
+    ],
+    "activeLeaseAndUncertainRawCount": 0,
+    "note": "24 retained blocked snapshots all have no lease and inactive. They do not prove persistent uncertain gate after successful recovery. Trace ring drop counters are diagnostic eviction, not proof of lost business inputs.",
+    "captureToReceiptWallClockGapSeconds": {
+      "count": 81,
+      "min": -0.213,
+      "p50": 6.758,
+      "p95": 7099.252,
+      "max": 15192.06
+    },
+    "captureToReceiptWallClockGapNote": "Viewer and Signal wall clocks differ. These are apparent capture/receipt offsets, with one negative sample, not exact network latency. Long offsets show delayed receipt/replay or clock error and must not place occurrence at receipt time."
+  },
+  "cases": [
+    {
+      "timeLocal": "2026-11-19 14:53:25.765",
+      "event": "engine-ping-timeout",
+      "enginePingFlushAgeMs": 20001,
+      "enginePongAgeMs": 45001,
+      "nodeWindowMaxLagMs": 1,
+      "nodeWriteBufferLength": 0,
+      "businessHeartbeatLastAcceptedAgeMs": 2034,
+      "lastAcceptedHeartbeatSeq": 279,
+      "lastAckEnqueuedHeartbeatSeq": 279,
+      "hostNearestLagMs": 0.883,
+      "interpretation": "Application heartbeat still reached server shortly before Engine ping timed out. Host loop did not stall at the sampled point; exact missing hop remains unknown."
+    },
+    {
+      "timeLocal": "2026-11-19 14:57:18.145",
+      "event": "engine-ping-timeout",
+      "enginePingFlushAgeMs": 20000,
+      "enginePongAgeMs": 45001,
+      "nodeWindowMaxLagMs": 2,
+      "businessHeartbeatLastAcceptedAgeMs": 3448,
+      "lastAcceptedHeartbeatSeq": 60,
+      "lastAckEnqueuedHeartbeatSeq": 60
+    },
+    {
+      "timeLocal": "2026-11-19 15:04:38.451",
+      "event": "rebind-confirmed-then-lease-expired",
+      "leaseEpoch": 217,
+      "grantRetryTimesLocal": [
+        "15:04:39.652",
+        "15:04:42.053"
+      ],
+      "expiredAtLocal": "15:04:50.568",
+      "receivedHeartbeatCountAfterRebind": 0,
+      "interpretation": "Host rebind confirmed, but no new application heartbeat arrived within the 12s lease period. Control grant receive/processing was not proven."
+    },
+    {
+      "timeLocal": "2026-11-19 15:15:10.361",
+      "event": "applied-reset-acks-while-viewer-trace-accepted-false",
+      "leaseEpoch": 229,
+      "hostAckOutcomes": [
+        "mouse applied",
+        "keyboard applied"
+      ],
+      "signalForwardToHostAckMs": 4.5,
+      "viewerClientRttMs": 268,
+      "viewerTraceRecoveryStartMonotonicMs": 2575102,
+      "viewerTraceAckMonotonicMs": 2575370,
+      "viewerTraceAccepted": false,
+      "releasedAtLocal": "15:15:11.429",
+      "interpretation": "Both Host ACKs are positive, but retained Viewer trace reports accepted=false. Source/identity/duplicate handling must be checked before calling this an actual lost reset ACK. Full per-attempt acceptance decision is missing."
+    }
+  ],
+  "limits": [
+    "Host log rotation retains only Nov 19 01:55:45 onward, leaving most of the requested two days without Host detail.",
+    "Captured time and receive time can differ by minutes/hours. Seven summary rows captured Nov 12 were received inside this window. Counts are by server receipt unless explicitly labeled captured.",
+    "No active Viewer was created, no inputs were sent, no services or tunnel were restarted, and no repository files were changed."
+  ]
+}

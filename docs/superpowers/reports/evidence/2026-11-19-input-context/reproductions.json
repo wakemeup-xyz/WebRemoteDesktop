@@ -1,0 +1,60 @@
+{
+  "scope": "offline-real-fixture-reproduction",
+  "baseCommit": "e75e7ebe3502b9f43545c4a6d9a2aef3b88a8ee9",
+  "sourceSHA256": {
+    "web-client/js/input.js": "01c0b0edfe4a5e8c1be615522ea4e51a2c67d8115a438df3b2e7496fa9198669",
+    "web-client/js/webrtc.js": "69e87bf51e1d22f6ebea6c39313d66036b91a67fa6881234e5b7a56264b87350",
+    "web-client/js/keyboard-transport.js": "9b11ef93325ff7a6a5d08117154fc1a93bec75dd7fd8bd07d26037e8f7dc0bc1",
+    "signal-server/websocket/signaling.js": "d8dcc05f548892c23358827853100be97ac0305e7ffa2da45232fa2f48219a27"
+  },
+  "baseline": {
+    "inputRecovery": {
+      "passed": 121,
+      "failed": 0
+    },
+    "controlHeartbeatContinuity": {
+      "passed": 28,
+      "failed": 0
+    }
+  },
+  "reproductions": [
+    {
+      "case": "old-heartbeat-rejection-after-new-grant",
+      "before": {
+        "serverState": "ACTIVE",
+        "viewerActive": true,
+        "newEpoch": 3,
+        "oldEpoch": 1
+      },
+      "after": {
+        "serverState": "ACTIVE",
+        "serverEpoch": 3,
+        "viewerActive": false,
+        "heartbeatTimerAlive": false,
+        "rejectionReason": "unauthorized"
+      },
+      "result": "DEFECT_REPRODUCED"
+    },
+    {
+      "case": "datachannel-unavailable-auto-keyboard-reset-applied",
+      "after": {
+        "keyboardState": "ready",
+        "pendingCount": 0,
+        "hasPending": false,
+        "composing": false,
+        "surface": "settled",
+        "deliveryUncertain": true,
+        "blockedReasons": [
+          "draft-uncertain"
+        ],
+        "recovery": "idle",
+        "retryHidden": true
+      },
+      "result": "DEFECT_REPRODUCED"
+    }
+  ],
+  "limits": [
+    "Fixtures use fake transport and clocks with actual product state machines. No real network or native desktop input was exercised.",
+    "Existing passing baselines omit these regressions. No product source fix has been applied."
+  ]
+}
