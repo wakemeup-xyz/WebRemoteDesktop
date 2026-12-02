@@ -12,3 +12,4 @@ reviewed up to 1b8779d5658f618dc47e9b96ac0e1c20f59bd7c5 @ 2026-08-07T23:48:13+08
 reviewed window 4bf35c3..7645862 @ 2026-09-03T14:55:00+08:00 (user-requested last few days: mobile remote control + stability)
 reviewed window 2863560..211777d @ 2026-09-03T16:40:00+08:00 (2026-08-08..2026-08-30: session/chrome/reconnect/media/terminal/docs)
 reviewed up to 76458620358652ce333be58ad547fd048c41b064 @ 2026-09-03T16:40:00+08:00
+reviewed up to 19ee2db @ 2026-12-03T05:35:38+08:00
