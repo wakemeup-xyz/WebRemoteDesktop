@@ -28,6 +28,11 @@
     'compositionend', 'focus', 'blur', 'hidden', 'visible', 'send', 'accept', 'reject',
   ]);
   const TRANSPORTS = new Set(['datachannel', 'socket', 'none']);
+  const ACK_DECISIONS = new Set([
+    'accepted', 'old-socket', 'old-attempt', 'lease-mismatch', 'source-mismatch',
+    'mirror-not-authorized', 'sequence-invalid', 'duplicate', 'unknown-pending',
+    'legacy-unscoped-rejection', 'invalid-shape',
+  ]);
   const FOCUS_KINDS = new Set(['desktop', 'mobile-text', 'local-editor', 'terminal', 'other']);
   const VISIBILITIES = new Set(['visible', 'hidden']);
   const STATES = new Set([
@@ -42,6 +47,7 @@
     'accepted', 'failed', 'pending', 'ready', 'blocked', 'reacquire-required', 'revoked',
   ]);
   const REASONS = new Set([
+    'signal-connect-error', 'negotiation-timeout',
     'no-active-control', 'inactive', 'viewport-unsupported', 'media-gate', 'manual-disconnect',
     'media-not-ready-for-attempt', 'keyboard-transport-blocked', 'keyboard-transport-reacquire-required',
     'keyboard-transport-revoked', 'keyboard-reset-pending', 'keyboard-blocked', 'surface-pending',
@@ -249,9 +255,13 @@
         'status', 'seq', 'appliedSeq', 'leaseEpoch', 'connectionAttemptId', 'inputIdHash', 'inputIdCount',
         'clientRttMs', 'focusKind', 'visibility', 'state', 'source', 'generation', 'gateAllowed',
         'surfaceState', 'recoveryState', 'pendingMouseReset', 'desktopWriteRecoveryState',
+        'receivingTransport', 'decision', 'cycleOwned',
       ]) {
         if (Object.prototype.hasOwnProperty.call(event, key)) copy[key] = event[key];
       }
+      if (copy.decision !== undefined && !ACK_DECISIONS.has(copy.decision)) delete copy.decision;
+      if (copy.receivingTransport !== undefined && !TRANSPORTS.has(copy.receivingTransport)) delete copy.receivingTransport;
+      if (copy.cycleOwned !== undefined && typeof copy.cycleOwned !== 'boolean') delete copy.cycleOwned;
       return copy;
     }
 
@@ -357,6 +367,11 @@
       if (phase) event.phase = phase;
       const transport = safeEnum(source.transport, TRANSPORTS);
       if (transport) event.transport = transport;
+      const receivingTransport = safeEnum(source.receivingTransport, TRANSPORTS);
+      if (receivingTransport) event.receivingTransport = receivingTransport;
+      const decision = safeEnum(source.decision, ACK_DECISIONS);
+      if (decision) event.decision = decision;
+      if (typeof source.cycleOwned === 'boolean') event.cycleOwned = source.cycleOwned;
       if (typeof source.accepted === 'boolean') event.accepted = source.accepted;
       const reason = safeReason(source.reason);
       if (reason) event.reason = reason;

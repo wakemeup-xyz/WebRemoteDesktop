@@ -103,6 +103,14 @@ test('durable recovery failure reason survives raw eviction without accepting fr
   assert.equal(summary.includes('PRIVATE_REASON_CANARY'),false);
 });
 
+test('durable summaries retain connection recovery reasons after raw eviction', t => {
+  const f = fixture(t, { maxPerViewer: 1 });
+  f.write('signal-failure', 'fixture-viewer', { reason: 'signal-connect-error' });
+  f.tick(); f.write('negotiation-failure', 'fixture-viewer', { reason: 'negotiation-timeout' });
+  const rows = f.store.listSummary({ from: 0, to: Infinity }).records;
+  assert.deepEqual(rows.map(row => row.reason).sort(), ['negotiation-timeout', 'signal-connect-error']);
+});
+
 test('summary console counters preserve unknown and reject malformed counter metadata', t => {
   const f=fixture(t);
   f.write('historical','viewer-old',{logCount:0,logs:[],inputTrace:{events:[{stage:'ack'}]}});

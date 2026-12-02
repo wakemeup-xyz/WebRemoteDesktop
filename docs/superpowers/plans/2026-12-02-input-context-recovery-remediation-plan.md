@@ -1,6 +1,6 @@
 # 输入上下文恢复与连接稳定性整改执行计划
 
-> 状态为方案待 review。当前源码基线为 `e75e7eb`，诊断文档提交为 `66c82da` 与 `934af0e`。本计划对应 [2026-12-02 spec](../specs/2026-12-02-input-context-recovery-remediation-design.md)。
+> 状态为实现完成、运行验收部分完成。Phase 1–5 的代码与离线回归已通过，Phase 6 已完成本地重载、正式入口授权探针和短时浏览器协议验收。物理输入、reset fault injection、safe quick tunnel 和 3 小时长会话保持未运行。执行记录见 [2026-12-03 执行记录](../reports/2026-12-03-input-context-recovery-execution.md)。
 
 ## 目标
 

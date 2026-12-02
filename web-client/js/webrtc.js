@@ -30,6 +30,13 @@ const PAINT_ISSUE_COPY = {
   },
 };
 
+const CONTROL_HEARTBEAT_SCOPE_VERSION = 1;
+const HEARTBEAT_SCOPE_ID_RE = /^[a-f0-9]{32}$/;
+
+function validHeartbeatScopeId(value) {
+  return typeof value === 'string' && HEARTBEAT_SCOPE_ID_RE.test(value);
+}
+
 // Keep recovery release reasons bounded and specific enough for the server
 // timeline.  Reset send/rejection failures must not be flattened into a
 // timeout: the safety action is identical (release, reset barrier, explicit
@@ -460,6 +467,7 @@ const WebRTC = {
   _controlHeartbeatTimer: null,
   _controlHeartbeatCapability: null,
   _controlHeartbeatScope: null,
+  _heartbeatScopeIdFactory: null,
   _controlHeartbeatPending: null,
   _controlHeartbeatObservation: null,
   _controlHeartbeatLastFailure: null,
@@ -4196,7 +4204,9 @@ const WebRTC = {
 
     onCurrentSocket('connected', (data) => {
       this._controlHeartbeatCapability = data.controlHeartbeatAckVersion === 1
-        ? { socket, socketId: socket.id } : null;
+        ? { socket, socketId: socket.id,
+          scopeVersion: data.controlHeartbeatScopeVersion === CONTROL_HEARTBEAT_SCOPE_VERSION
+            ? CONTROL_HEARTBEAT_SCOPE_VERSION : null } : null;
       if (this.hasActiveControl()) {
         // A capability-bearing welcome can arrive after the lease was granted
         // and the attempt was already bound. Re-send the binding before the
@@ -4360,9 +4370,41 @@ const WebRTC = {
     onCurrentSocket('control-acquire-result', (data) => this.handleControlAcquireResult(data));
     onCurrentSocket('control-revoked', () => this.freezeControl('control-revoked'));
     onCurrentSocket('control-transition-failed', () => this.freezeControl('control-transition-failed'));
-    onCurrentSocket('control-heartbeat-rejected', () => {
+    onCurrentSocket('control-heartbeat-rejected', (data = {}) => {
       this.observeControlHeartbeat('rejected');
-      this.freezeControl('control-heartbeat-rejected');
+      const scope = this._controlHeartbeatScope;
+      const hasScopedFields = ['heartbeatScopeVersion', 'heartbeatScopeId',
+        'heartbeatSeq', 'leaseEpoch', 'connectionAttemptId', 'connectionAttemptSequence']
+        .some(key => Object.prototype.hasOwnProperty.call(data || {}, key));
+      const hasCompleteScopedShape = ['schemaVersion', 'heartbeatScopeVersion', 'heartbeatScopeId',
+        'heartbeatSeq', 'leaseEpoch', 'connectionAttemptId', 'connectionAttemptSequence']
+        .every(key => Object.prototype.hasOwnProperty.call(data || {}, key));
+      const validScopedShape = Boolean(hasCompleteScopedShape
+        && data?.schemaVersion === 1
+        && data.heartbeatScopeVersion === CONTROL_HEARTBEAT_SCOPE_VERSION
+        && validHeartbeatScopeId(data.heartbeatScopeId)
+        && Number.isSafeInteger(data.heartbeatSeq)
+        && data.heartbeatSeq >= 1
+        && Number.isSafeInteger(data.leaseEpoch) && data.leaseEpoch >= 0
+        && typeof data.connectionAttemptId === 'string'
+        && data.connectionAttemptId.length > 0
+        && Number.isSafeInteger(data.connectionAttemptSequence)
+        && data.connectionAttemptSequence >= 1);
+      const validScopedRejection = Boolean(scope && this.isCurrentControlHeartbeatScope(scope)
+        && validScopedShape
+        && data.heartbeatScopeId === scope.heartbeatScopeId
+        && data.leaseEpoch === scope.lease.leaseEpoch
+        && data.connectionAttemptId === scope.attempt
+        && data.connectionAttemptSequence === scope.attemptSequence
+        && data.heartbeatSeq <= scope.sequence
+        && data.heartbeatSeq > (scope.lastAcknowledgedSequence || 0));
+      if (validScopedRejection || !hasScopedFields || !validScopedShape) {
+        this.freezeControl(validScopedRejection
+          ? 'control-heartbeat-rejected'
+          : hasScopedFields ? 'control-heartbeat-invalid-shape' : 'legacy-unscoped-rejection');
+        return;
+      }
+      this.observeControlHeartbeat('stale-rejection');
     });
     onCurrentSocket('media-activity-ack', (data) => this.handleMediaActivityAck(data));
     onCurrentSocket('relay-stream-control-ack', (data) => this.handleMediaActivityAck(data));
@@ -4703,14 +4745,20 @@ const WebRTC = {
       && this.isCurrentControlHeartbeatScope(this._controlHeartbeatScope)) return;
     this.stopControlHeartbeat();
     if (!this.hasActiveControl() || !this.socket?.connected) return;
+    const heartbeatScopeId = capability?.scopeVersion === CONTROL_HEARTBEAT_SCOPE_VERSION
+      ? this.createHeartbeatScopeId() : null;
     const scope = this._controlHeartbeatScope = {
       socket: this.socket, socketId: this.socket.id, lease: this.controlState.lease,
       attempt: this.currentConnectionAttemptId, attemptSequence: this.connectionAttemptSequence,
-      acknowledged, sequence: 0, lastAcknowledgedSequence: null, consecutiveTimeouts: 0,
+      acknowledged, heartbeatScopeId, sequence: 0, lastAcknowledgedSequence: null, consecutiveTimeouts: 0,
     };
     const heartbeat = () => {
       if (!this.isCurrentControlHeartbeatScope(scope)) return;
-      const payload = { leaseId: scope.lease.leaseId, leaseEpoch: scope.lease.leaseEpoch };
+      const payload = { leaseId: scope.lease.leaseId, leaseEpoch: scope.lease.leaseEpoch,
+        ...(validHeartbeatScopeId(scope.heartbeatScopeId) ? {
+          heartbeatScopeVersion: CONTROL_HEARTBEAT_SCOPE_VERSION,
+          heartbeatScopeId: scope.heartbeatScopeId,
+        } : {}) };
       if (!scope.acknowledged) {
         scope.socket.emit('control-heartbeat', payload);
         return;
@@ -4737,6 +4785,9 @@ const WebRTC = {
           if (ack?.schemaVersion === 1 && ack.status === 'accepted'
             && ack.heartbeatSeq === sequence && ack.leaseEpoch === scope.lease.leaseEpoch
             && ack.connectionAttemptId === scope.attempt && ack.connectionAttemptSequence === scope.attemptSequence
+            && (!scope.heartbeatScopeId
+              || (ack.heartbeatScopeVersion === CONTROL_HEARTBEAT_SCOPE_VERSION
+                && ack.heartbeatScopeId === scope.heartbeatScopeId))
             && performance.now() < pending.deadline) {
             scope.consecutiveTimeouts = 0;
             scope.lastAcknowledgedSequence = sequence;
@@ -4765,6 +4816,29 @@ const WebRTC = {
       && this.connectionAttemptSequence === scope.attemptSequence && !this.manualDisconnect && !this._superseded);
   },
 
+  createHeartbeatScopeId() {
+    try {
+      if (typeof this._heartbeatScopeIdFactory === 'function') {
+        const injected = this._heartbeatScopeIdFactory();
+        if (validHeartbeatScopeId(injected)) return injected;
+      }
+    } catch (_) { /* Fall through to the browser's secure random source. */ }
+    try {
+      const cryptoApi = globalThis.crypto;
+      if (typeof cryptoApi?.getRandomValues === 'function') {
+        const bytes = new Uint8Array(16);
+        cryptoApi.getRandomValues(bytes);
+        const value = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+        if (validHeartbeatScopeId(value)) return value;
+      }
+      if (typeof cryptoApi?.randomUUID === 'function') {
+        const value = cryptoApi.randomUUID().replaceAll('-', '').toLowerCase();
+        if (validHeartbeatScopeId(value)) return value;
+      }
+    } catch (_) { /* Legacy heartbeat remains fail-closed when crypto is unavailable. */ }
+    return null;
+  },
+
   clearPendingControlHeartbeat() {
     const pending = this._controlHeartbeatPending;
     if (pending?.timer != null) clearTimeout(pending.timer);
@@ -4773,10 +4847,11 @@ const WebRTC = {
 
   observeControlHeartbeat(reason, roundTripMs = null) {
     const observation = this._controlHeartbeatObservation ||= {
-      sent: 0, acknowledged: 0, timeouts: 0, rejected: 0, lastAckAt: null,
+      sent: 0, acknowledged: 0, timeouts: 0, rejected: 0, staleRejections: 0, lastAckAt: null,
       lastAckRttMs: null, maxAckRttMs: null, reason: 'none',
     };
-    const counter = reason === 'ack-timeout' ? 'timeouts' : reason;
+    const counter = reason === 'ack-timeout' ? 'timeouts'
+      : reason === 'stale-rejection' ? 'staleRejections' : reason;
     if (Object.prototype.hasOwnProperty.call(observation, counter) && typeof observation[counter] === 'number') {
       observation[counter] = Math.min(999999999, observation[counter] + 1);
     }
@@ -4798,11 +4873,15 @@ const WebRTC = {
       consecutiveTimeouts: this._controlHeartbeatScope?.consecutiveTimeouts || 0, reconnectThreshold: 2,
       currentScopeSequence: this._controlHeartbeatScope?.sequence || null,
       lastAcknowledgedSequence: this._controlHeartbeatScope?.lastAcknowledgedSequence ?? null,
+      heartbeatScopeVersion: this._controlHeartbeatScope?.heartbeatScopeId
+        ? CONTROL_HEARTBEAT_SCOPE_VERSION : null,
+      heartbeatScopeIdPresent: validHeartbeatScopeId(this._controlHeartbeatScope?.heartbeatScopeId),
       pendingAgeMs: pending ? Math.max(0, performance.now() - pending.startedAt) : null,
       lastAckAgeMs: observation?.lastAckAt == null ? null : Math.max(0, performance.now() - observation.lastAckAt),
       lastAckRttMs: observation?.lastAckRttMs ?? null, maxAckRttMs: observation?.maxAckRttMs ?? null,
       sent: observation?.sent || 0, acknowledged: observation?.acknowledged || 0,
       timeouts: observation?.timeouts || 0, rejected: observation?.rejected || 0,
+      staleRejections: observation?.staleRejections || 0,
       reason: observation?.reason || 'none',
       ...(this._controlHeartbeatLastFailure ? {
         lastFailureAgeMs: Math.max(0, performance.now() - this._controlHeartbeatLastFailure.at),
@@ -5690,7 +5769,7 @@ const WebRTC = {
     this._quarantinedInputChannel = channel;
     this._inputDcDegraded = true;
     console.warn('[INPUT-DC] Reliable input ACK timed out; using Socket.IO reason=%s', reason);
-    if (typeof Input !== 'undefined') Input.setKeyboardDataChannelAvailable?.(false);
+    if (typeof Input !== 'undefined') Input.setKeyboardDataChannelAvailable?.(false, { reason });
     return true;
   },
 

@@ -63,6 +63,15 @@ function isValidConnectionAttemptId(value) {
     && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value);
 }
 
+function isValidHeartbeatScopeId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+}
+
+function hasValidHeartbeatScope(data) {
+  return Boolean(data && data.heartbeatScopeVersion === 1
+    && isValidHeartbeatScopeId(data.heartbeatScopeId));
+}
+
 function validV2InputAckShape(data) {
   if (data.schemaVersion !== 2) return false;
   if (data.connectionAttemptId !== undefined
@@ -1617,6 +1626,7 @@ function setupSignaling(io, options = {}) {
         role: 'viewer',
         status: 'ok',
         controlHeartbeatAckVersion: 1,
+        controlHeartbeatScopeVersion: 1,
         ...(humanAdmission ? { viewerAdmission: { mode: 'resume', generation: humanAdmission.generation } } : {}),
         hostOnline: connections.host !== null,
         inputProtocolVersion: socket.inputProtocolVersion,
@@ -1738,10 +1748,14 @@ function setupSignaling(io, options = {}) {
       if (role !== 'viewer' || !isActiveViewerSocket(socket)) return;
       if (!data || typeof data !== 'object' || Array.isArray(data)) return;
       const progress = mediaActivityProgress.get(socket.id);
+      const scopedHeartbeat = hasValidHeartbeatScope(data);
+      const hasHeartbeatScopeFields = Object.prototype.hasOwnProperty.call(data, 'heartbeatScopeVersion')
+        || Object.prototype.hasOwnProperty.call(data, 'heartbeatScopeId');
       const ackScopeMatches = Boolean(progress && data.heartbeatAckVersion === 1
         && Number.isSafeInteger(data.heartbeatSeq) && data.heartbeatSeq >= 1
         && progress?.connectionAttemptId === data.connectionAttemptId
-        && progress?.connectionAttemptSequence === data.connectionAttemptSequence);
+        && progress?.connectionAttemptSequence === data.connectionAttemptSequence
+        && (!hasHeartbeatScopeFields || scopedHeartbeat));
       const result = withLeaseExpiry(() => desktopLease.heartbeat({
         viewerId: socket.id,
         leaseId: data.leaseId,
@@ -1751,12 +1765,32 @@ function setupSignaling(io, options = {}) {
       if (result.ok) clearGrantDelivery(socket.id);
       const observation = observeControlHeartbeat(socket, data, result, ackScopeMatches);
       if (!result.ok && observation.rejected === 1) summarizeControlHeartbeat(socket, 'rejected');
-      if (!result.ok) socket.emit('control-heartbeat-rejected', { reason: result.reason });
+      if (!result.ok) {
+        const rejection = { schemaVersion: 1, reason: result.reason };
+        const scopedRejectionShape = scopedHeartbeat
+          && Number.isSafeInteger(data.heartbeatSeq) && data.heartbeatSeq >= 1
+          && Number.isSafeInteger(data.leaseEpoch) && data.leaseEpoch >= 0
+          && isValidConnectionAttemptId(data.connectionAttemptId)
+          && isValidConnectionAttemptSequence(data.connectionAttemptSequence);
+        if (scopedRejectionShape) {
+          rejection.heartbeatScopeVersion = 1;
+          rejection.heartbeatScopeId = data.heartbeatScopeId;
+          rejection.heartbeatSeq = data.heartbeatSeq;
+          rejection.leaseEpoch = data.leaseEpoch;
+          rejection.connectionAttemptId = data.connectionAttemptId;
+          rejection.connectionAttemptSequence = data.connectionAttemptSequence;
+        }
+        socket.emit('control-heartbeat-rejected', rejection);
+      }
       if (result.ok && ackScopeMatches && typeof acknowledge === 'function') {
         try {
           acknowledge({ schemaVersion: 1, status: 'accepted', heartbeatSeq: data.heartbeatSeq,
             leaseEpoch: data.leaseEpoch, connectionAttemptId: progress.connectionAttemptId,
-            connectionAttemptSequence: progress.connectionAttemptSequence });
+            connectionAttemptSequence: progress.connectionAttemptSequence,
+            ...(scopedHeartbeat ? {
+              heartbeatScopeVersion: 1,
+              heartbeatScopeId: data.heartbeatScopeId,
+            } : {}) });
           observation.ackEnqueued = heartbeatCount(observation.ackEnqueued + 1);
           observation.lastAckEnqueuedHeartbeatSeq = data.heartbeatSeq;
         } catch (_error) { /* Renewal is already committed; ACK enqueue is best effort. */ }

@@ -21,7 +21,8 @@ const { DesktopControlLease } = require('../lib/desktop-control-lease');
 const { FakeSocket, makeIo } = require('./signaling-test-fixture');
 
 function fixture({ capability = true, dropHeartbeat = false, ackDelay = 0,
-  bufferedEngine = false, summaryThrows = false, ackTransform = value => value } = {}) {
+  bufferedEngine = false, summaryThrows = false, ackTransform = value => value,
+  scopeIdFactory = null } = {}) {
   let now = 0, nextTimer = 0, nextAck = 0;
   const timers = new Map(), ackTable = new Map(), callbacks = [], emitted = [], events = [];
   const setTimer = (fn, ms, repeat = 0) => {
@@ -115,6 +116,7 @@ function fixture({ capability = true, dropHeartbeat = false, ackDelay = 0,
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../web-client/js/webrtc.js'), 'utf8')
     + '\nglobalThis.testWebRTC = WebRTC;', context);
   const viewer = context.testWebRTC;
+  viewer._heartbeatScopeIdFactory = scopeIdFactory;
   Object.assign(viewer, { socket: client, currentConnectionAttemptId: 'heartbeat-attempt', connectionAttemptSequence: 1,
     pc: { connectionState: 'connected', close() {} }, hasPaintedFrame: true, uiPhase: 'connected' });
   for (const name of ['updateControlUI', 'renderPortSearchStatus', 'applyHostCapabilities', 'requestControl',
@@ -270,6 +272,110 @@ test('explicit rejection preserves fail-closed control behavior without automati
   h.client.emit('control-heartbeat', { leaseId: 'wrong-lease', leaseEpoch: h.grant.leaseEpoch });
   assert.equal(h.viewer.hasActiveControl(), false);
   h.advance(3000); assert.equal(h.engineCloses(), 0);
+});
+
+test('scoped heartbeat carries a secure scope and accepts a matching ACK', () => {
+  const scopeId = '0123456789abcdef0123456789abcdef';
+  const h = fixture({ scopeIdFactory: () => scopeId });
+  const scope = h.viewer._controlHeartbeatScope;
+  const heartbeat = h.emitted.find(row => row.event === 'control-heartbeat').payload;
+  assert.equal(heartbeat.heartbeatScopeVersion, 1);
+  assert.equal(heartbeat.heartbeatScopeId, scopeId);
+  assert.equal(scope.heartbeatScopeId, scopeId);
+  h.advance(0);
+  assert.equal(h.viewer.getControlHeartbeatSnapshot().heartbeatScopeIdPresent, true);
+  assert.equal(h.viewer.hasActiveControl(), true);
+});
+
+test('server echoes only the scoped heartbeat identity on a scoped rejection', () => {
+  const scopeId = '11111111111111111111111111111111';
+  const h = fixture({ scopeIdFactory: () => scopeId });
+  const scope = h.viewer._controlHeartbeatScope;
+  h.client.emit('control-heartbeat', {
+    leaseId: 'wrong-lease', leaseEpoch: scope.lease.leaseEpoch,
+    heartbeatAckVersion: 1, heartbeatScopeVersion: 1, heartbeatScopeId: scopeId,
+    heartbeatSeq: scope.sequence, connectionAttemptId: scope.attempt,
+    connectionAttemptSequence: scope.attemptSequence,
+  });
+  const rejection = h.serverViewer().sent.filter(entry => entry.event === 'control-heartbeat-rejected').at(-1)?.data;
+  assert.equal(rejection.schemaVersion, 1);
+  assert.equal(rejection.heartbeatScopeVersion, 1);
+  assert.equal(rejection.heartbeatScopeId, scopeId);
+  assert.equal(rejection.heartbeatSeq, scope.sequence);
+  assert.equal(rejection.leaseEpoch, scope.lease.leaseEpoch);
+  assert.equal(rejection.connectionAttemptId, scope.attempt);
+  assert.equal(rejection.leaseId, undefined);
+});
+
+test('server echoes a scoped identity even when the request belongs to an old attempt', () => {
+  const scopeId = '22222222222222222222222222222222';
+  const h = fixture({ scopeIdFactory: () => scopeId });
+  const scope = h.viewer._controlHeartbeatScope;
+  h.client.emit('control-heartbeat', {
+    leaseId: 'old-lease-token', leaseEpoch: scope.lease.leaseEpoch,
+    heartbeatAckVersion: 1, heartbeatScopeVersion: 1, heartbeatScopeId: scopeId,
+    heartbeatSeq: 1, connectionAttemptId: 'old-heartbeat-attempt', connectionAttemptSequence: 1,
+  });
+  const rejection = h.serverViewer().sent.filter(entry => entry.event === 'control-heartbeat-rejected').at(-1)?.data;
+  assert.equal(rejection.heartbeatScopeId, scopeId);
+  assert.equal(rejection.connectionAttemptId, 'old-heartbeat-attempt');
+  h.deliver('control-heartbeat-rejected', rejection);
+  assert.equal(h.viewer.hasActiveControl(), true);
+  assert.ok(h.viewer.getControlHeartbeatSnapshot().staleRejections >= 1);
+});
+
+test('a matching scoped heartbeat rejection freezes only the current scope', () => {
+  const scopeId = 'fedcba9876543210fedcba9876543210';
+  const h = fixture({ scopeIdFactory: () => scopeId });
+  const scope = h.viewer._controlHeartbeatScope;
+  h.deliver('control-heartbeat-rejected', {
+    schemaVersion: 1, heartbeatScopeVersion: 1, heartbeatScopeId: scopeId,
+    heartbeatSeq: scope.sequence, leaseEpoch: scope.lease.leaseEpoch,
+    connectionAttemptId: scope.attempt, connectionAttemptSequence: scope.attemptSequence,
+    reason: 'unauthorized',
+  });
+  assert.equal(h.viewer.hasActiveControl(), false);
+  assert.equal(h.viewer.getControlHeartbeatSnapshot().rejected, 1);
+});
+
+test('a stale scoped rejection cannot freeze a successor heartbeat scope', () => {
+  const ids = ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'];
+  const h = fixture({ scopeIdFactory: () => ids.shift() });
+  const oldScope = h.viewer._controlHeartbeatScope;
+  h.viewer.stopControlHeartbeat();
+  h.viewer.startControlHeartbeat();
+  const current = h.viewer._controlHeartbeatScope;
+  assert.notEqual(current.heartbeatScopeId, oldScope.heartbeatScopeId);
+  h.deliver('control-heartbeat-rejected', {
+    schemaVersion: 1, heartbeatScopeVersion: 1, heartbeatScopeId: oldScope.heartbeatScopeId,
+    heartbeatSeq: oldScope.sequence, leaseEpoch: oldScope.lease.leaseEpoch,
+    connectionAttemptId: oldScope.attempt, connectionAttemptSequence: oldScope.attemptSequence,
+    reason: 'unauthorized',
+  });
+  assert.equal(h.viewer.hasActiveControl(), true);
+  assert.equal(h.viewer.getControlHeartbeatSnapshot().staleRejections, 1);
+});
+
+test('a partial scoped rejection fails closed instead of being treated as stale', () => {
+  const scopeId = '33333333333333333333333333333333';
+  const h = fixture({ scopeIdFactory: () => scopeId });
+  h.deliver('control-heartbeat-rejected', {
+    schemaVersion: 1, heartbeatScopeVersion: 1, heartbeatScopeId: scopeId,
+    heartbeatSeq: 1, reason: 'unauthorized',
+  });
+  assert.equal(h.viewer.hasActiveControl(), false);
+});
+
+test('a malformed full scoped rejection fails closed instead of being treated as stale', () => {
+  const h = fixture({ scopeIdFactory: () => '44444444444444444444444444444444' });
+  const scope = h.viewer._controlHeartbeatScope;
+  h.deliver('control-heartbeat-rejected', {
+    schemaVersion: 1, heartbeatScopeVersion: 1, heartbeatScopeId: 'bad-scope',
+    heartbeatSeq: 1, leaseEpoch: scope.lease.leaseEpoch,
+    connectionAttemptId: scope.attempt, connectionAttemptSequence: scope.attemptSequence,
+    reason: 'unauthorized',
+  });
+  assert.equal(h.viewer.hasActiveControl(), false);
 });
 
 for (const inactive of ['hidden', 'manual-disconnect', 'superseded', 'pagehide']) {

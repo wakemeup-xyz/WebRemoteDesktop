@@ -232,6 +232,11 @@ const INPUT_DIAGNOSTIC_KEYBOARD_STATES = new Set([
 ]);
 const INPUT_DIAGNOSTIC_ADAPTERS = new Set(['dataChannel', 'socket']);
 const INPUT_DIAGNOSTIC_TRANSPORTS = new Set(['datachannel', 'socket', 'none']);
+const INPUT_DIAGNOSTIC_ACK_DECISIONS = new Set([
+  'accepted', 'old-socket', 'old-attempt', 'lease-mismatch', 'source-mismatch',
+  'mirror-not-authorized', 'sequence-invalid', 'duplicate', 'unknown-pending',
+  'legacy-unscoped-rejection', 'invalid-shape',
+]);
 const INPUT_DIAGNOSTIC_TYPES = new Set(['keyboard', 'mouse', 'pointer', 'text', 'control', 'command']);
 const INPUT_DIAGNOSTIC_ACTIONS = new Set([
   'key', 'keydown', 'keyup', 'text', 'chord', 'batch', 'down', 'up', 'move', 'wheel', 'reset', 'click', 'ack',
@@ -259,7 +264,7 @@ const INPUT_DIAGNOSTIC_STATUSES = new Set([
   'accepted', 'failed', 'pending', 'ready', 'blocked', 'reacquire-required', 'revoked',
 ]);
 const INPUT_DIAGNOSTIC_REASONS = new Set([
-  'signal-connect-error', 'no-active-control', 'inactive', 'viewport-unsupported', 'media-gate', 'manual-disconnect',
+  'signal-connect-error', 'negotiation-timeout', 'no-active-control', 'inactive', 'viewport-unsupported', 'media-gate', 'manual-disconnect',
   'media-not-ready-for-attempt', 'keyboard-transport-blocked', 'keyboard-transport-reacquire-required',
   'keyboard-transport-revoked', 'keyboard-reset-pending', 'keyboard-blocked', 'surface-pending',
   'surface-uncertain', 'mouse-reset-pending', 'desktop-write-reacquire-required', 'draft-composing',
@@ -348,10 +353,14 @@ function safeTraceEvent(event) {
   copyEnum('action', INPUT_DIAGNOSTIC_ACTIONS);
   copyEnum('phase', INPUT_DIAGNOSTIC_PHASES);
   copyEnum('transport', INPUT_DIAGNOSTIC_TRANSPORTS);
+  copyEnum('receivingTransport', INPUT_DIAGNOSTIC_TRANSPORTS);
+  copyEnum('decision', INPUT_DIAGNOSTIC_ACK_DECISIONS);
   ['accepted', 'gateAllowed', 'pendingMouseReset'].forEach((key) => {
     const value = safeBoolean(event[key]);
     if (value !== null) clean[key] = value;
   });
+  const cycleOwned = safeBoolean(event.cycleOwned);
+  if (cycleOwned !== null) clean.cycleOwned = cycleOwned;
   const reason = safeReason(event.reason);
   if (reason !== null) clean.reason = reason;
   const status = safeEnum(event.status, INPUT_DIAGNOSTIC_STATUSES);

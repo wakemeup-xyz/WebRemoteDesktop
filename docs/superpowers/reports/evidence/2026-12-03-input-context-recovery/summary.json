@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "observedAt": "2026-12-02T18:03:13Z",
+  "source": "scripts/runtime_reliability_acceptance_final.py",
+  "formalEntryProbe": {
+    "url": "https://link.stockhub.wiki",
+    "status": "PASS",
+    "httpStatus": 200,
+    "deliverable": true,
+    "authenticatedViewerHtml": 200,
+    "authenticatedApiStatus": 200
+  },
+  "gates": {
+    "9B_resume_p95_20_runs": {
+      "status": "PASS",
+      "count_ok": 20,
+      "count_total": 20,
+      "p50": 315.0,
+      "p95": 332,
+      "max": 429,
+      "min": 108
+    },
+    "9B_suspend_15s_payload_stop_recheck": {
+      "status": "PASS",
+      "byte_delta": 0,
+      "frame_delta": 0
+    },
+    "9C_keyboard_browser_protocol_matrix_v2": {
+      "status": "PASS",
+      "input_ready": true
+    },
+    "9B_mouse_protocol_v2": {
+      "status": "PASS",
+      "input_ready": true,
+      "target_ready": true
+    },
+    "9D_formal_dual_viewer": {
+      "status": "PASS",
+      "revoke_seen": true,
+      "single_writer": true,
+      "old_controller_local_write_rejected": true,
+      "single_desktop_policy": true
+    },
+    "9D_formal_tunnel_mode_media": {
+      "status": "PASS",
+      "count_ok": 20,
+      "count_total": 20,
+      "p50": 449.5,
+      "p95": 494
+    },
+    "9C_physical_keyboard": {
+      "status": "NOT RUN"
+    },
+    "9C_os_reserved": {
+      "status": "NOT RUN"
+    },
+    "9A_reset_blocked_fault_injection": {
+      "status": "NOT RUN"
+    },
+    "9D_trycloudflare_safe_url": {
+      "status": "NOT RUN"
+    },
+    "9D_formal_entry": {
+      "status": "BLOCKED"
+    }
+  },
+  "limits": [
+    "physical-keyboard",
+    "os-reserved",
+    "reset-fault-injection",
+    "safe-quick-tunnel",
+    "three-hour-session"
+  ]
+}

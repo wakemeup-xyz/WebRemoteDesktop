@@ -75,16 +75,20 @@ wait_for_host_auth() {
 cd "$PROJECT_DIR/python-host"
 trim_launch_log
 echo "=== LaunchAgent starting host ===" >> "$LOG_FILE"
+echo "host_lifecycle event=start supervisor=launchagent pid=$$ parentPid=$PPID reason=launchagent" >> "$LOG_FILE"
 echo "$TURN_ENV_SUMMARY" >> "$LOG_FILE"
 
 if ! wait_for_signal_server; then
+  echo "host_lifecycle event=preflight-failed supervisor=launchagent reason=signal-health" >> "$LOG_FILE"
   echo "Signal server health check failed: $HEALTH_URL" >> "$LOG_FILE"
   exit 0
 fi
 echo "Signal server healthy: $HEALTH_URL" >> "$LOG_FILE"
 if ! wait_for_host_auth; then
+  echo "host_lifecycle event=preflight-failed supervisor=launchagent reason=host-auth" >> "$LOG_FILE"
   echo "Host auth preflight failed: $HOST_AUTH_URL" >> "$LOG_FILE"
   exit 0
 fi
 echo "Host auth preflight succeeded: $HOST_AUTH_URL" >> "$LOG_FILE"
+echo "host_lifecycle event=ready supervisor=launchagent pid=$$ parentPid=$PPID reason=preflight-ok" >> "$LOG_FILE"
 exec "$PYTHON_BIN" host.py

@@ -1,6 +1,6 @@
 # 输入上下文恢复与连接稳定性整改设计
 
-日期为 2026-12-02，时区 Asia/Shanghai。本文在 [2026-11-19 输入上下文与控制确认收敛设计](2026-11-19-input-context-reconciliation-design.md) 的基础上吸收最近两天日志证据，作为进入编码前的增量 spec。当前源码基线为 `e75e7eb`，已有诊断提交为 `66c82da` 与 `934af0e`。本轮仍处于方案阶段。
+日期为 2026-12-02，时区 Asia/Shanghai。本文在 [2026-11-19 输入上下文与控制确认收敛设计](2026-11-19-input-context-reconciliation-design.md) 的基础上吸收最近两天日志证据，作为整改实现的增量 spec。当前源码基线为 `e75e7eb`，设计提交为 `f78297b`。实施和 review 记录见 [2026-12-03 执行记录](../reports/2026-12-03-input-context-recovery-execution.md)。
 
 ## 1. 问题定义与证据
 

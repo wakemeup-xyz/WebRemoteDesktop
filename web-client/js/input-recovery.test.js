@@ -1147,6 +1147,36 @@ test('both recovery ACK orders restore mobile transport before fresh textarea in
   }
 });
 
+test('DataChannel loss with no lease records pending context and starts one dual reset after regrant', () => {
+  const h = loadRecoveryFixture();
+  h.Input.setControlLease(null);
+  h.setDataChannelOpen(false);
+  const before = h.inputs().length;
+  h.Input.setKeyboardDataChannelAvailable(false);
+  assert.equal(h.inputs().length, before);
+  assert.equal(h.Input._recoveryCycle.state, 'idle');
+  assert.equal(h.Input.getDiagnosticState().recovery.pendingWithoutLease, true);
+
+  h.Input.setControlLease({ leaseId: 'regrant-lease', leaseEpoch: 8 });
+  const resets = h.inputs().slice(before).filter((payload) => payload.action === 'reset');
+  assert.equal(resets.filter((payload) => payload.type === 'keyboard').length, 1);
+  assert.equal(resets.filter((payload) => payload.type === 'mouse').length, 1);
+  resets.forEach((payload) => h.ack(payload));
+  assert.equal(h.Input.getDiagnosticState().recovery.state, 'recovered');
+  assert.equal(h.Input.getDiagnosticState().recovery.contextRecoveryRequired, false);
+});
+
+test('DataChannel loss claims the transport keyboard reset without duplicating it', () => {
+  const h = loadRecoveryFixture();
+  h.setDataChannelOpen(false);
+  h.Input.setKeyboardDataChannelAvailable(false);
+  const resets = h.inputs().filter((payload) => payload.action === 'reset');
+  assert.equal(resets.filter((payload) => payload.type === 'keyboard').length, 1);
+  assert.equal(resets.filter((payload) => payload.type === 'mouse').length, 1);
+  resets.forEach((payload) => h.ack(payload));
+  assert.equal(h.Input.getDiagnosticState().recovery.state, 'recovered');
+});
+
 test('owned reset rejection ACK with a non-adjacent applied prefix fails recovery immediately', () => {
   for (const status of ['stale-lease', 'invalid-input', 'unsupported-code', 'execution-failed']) {
     for (const type of ['mouse', 'keyboard']) {

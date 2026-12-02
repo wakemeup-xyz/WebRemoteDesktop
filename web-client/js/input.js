@@ -151,6 +151,10 @@ const Input = {
   _mobileTextReturnFocus: null,
   _mobileResetPending: false,
   _mobileResetAckInFlight: false,
+  // A DataChannel loss invalidates the remote input context even when no
+  // lease is currently installed. This marker is owned by Input. It never
+  // owns an ACK and never sends a reset without an active lease.
+  _transportContextRecoveryPending: null,
   _recoveryTimer: null,
   _recoveryAutoIdentity: null,
   _recoveryFailureCaptureCycle: null,
@@ -316,9 +320,20 @@ const Input = {
     this.updateMobileTextInputState(this.mobileTextInputAdapter.getSnapshot());
   },
 
-  setKeyboardDataChannelAvailable(available) {
+  setKeyboardDataChannelAvailable(available, options = {}) {
     this.initKeyboardController();
     if (!this.keyboardTransport) return;
+    const unavailableReason = ['datachannel-unavailable', 'input-ack-timeout', 'dc-stuck',
+      'input-surface-ack-timeout'].includes(options?.reason)
+      ? options.reason : 'datachannel-unavailable';
+    if (!available) {
+      this._transportContextRecoveryPending = {
+        reason: unavailableReason,
+        leaseEpoch: Number.isInteger(this.activeControlLease?.leaseEpoch)
+          ? this.activeControlLease.leaseEpoch : null,
+        attemptId: this._currentConnectionAttemptId(),
+      };
+    }
     // A signaling outage temporarily parks the same lease. Defer transport
     // reset until the authenticated grant returns and Socket.IO can carry it.
     if (this._suspendedControlLease && !this.activeControlLease) return;
@@ -340,8 +355,11 @@ const Input = {
       this.keyboardTransport.markAdapterAvailable('dataChannel');
       this._maybeAutoRecover('datachannel-available');
     } else {
-      this.mobileTextInputAdapter?.invalidateContext?.('datachannel-unavailable');
+      this.mobileTextInputAdapter?.invalidateContext?.(unavailableReason);
       this.keyboardTransport.markAdapterUnavailable('dataChannel');
+      // The transport may have emitted a keyboard reset above. Input claims
+      // that pending record below instead of emitting a duplicate reset.
+      this._maybeAutoRecover(unavailableReason);
     }
     this._syncMobileTextTransport();
     this.updateKeyboardUI();
@@ -498,6 +516,15 @@ const Input = {
       }
     }
     this.activeControlLease = nextLease;
+    if (nextLease && this._transportContextRecoveryPending) {
+      // A pending transport incident survives lease rebinding, but its owner
+      // must be migrated before the new cycle can claim its ACKs.
+      this._transportContextRecoveryPending = {
+        ...this._transportContextRecoveryPending,
+        leaseEpoch: nextLease.leaseEpoch,
+        attemptId: this._currentConnectionAttemptId(),
+      };
+    }
     if (typeof LatencyMonitor !== 'undefined') {
       try { LatencyMonitor.setScope?.(this.latencyScope()); } catch (_) {}
     }
@@ -537,9 +564,11 @@ const Input = {
     if (!options.deferTrace) {
       try { metadata = this.peekInputAckMetadata(ack, source); } catch (_) {}
     }
+    if (metadata && source?.transport) metadata.receivingTransport = source.transport;
     if (source && !this.keyboardTransport?.ownsAckSource?.(ack, source)) {
       const result = { status: 'stale' };
-      if (!options.deferTrace) this._recordInputAck('keyboard', ack, result, metadata);
+      if (!options.deferTrace) this._recordInputAck('keyboard', ack, result,
+        metadata ? { ...metadata, decision: 'source-mismatch' } : { decision: 'source-mismatch' });
       return result;
     }
     let result;
@@ -963,6 +992,20 @@ const Input = {
     const accepted = typeof ack?.accepted === 'boolean'
       ? ack.accepted : ['applied', 'duplicate'].includes(result?.status);
     const identity = this._traceIdentity();
+    const statusDecision = {
+      'stale-lease': 'lease-mismatch',
+      'sequence-gap': 'sequence-invalid',
+      'invalid-input': 'unknown-pending',
+      'unsupported-code': 'unknown-pending',
+      'reacquire-required': 'unknown-pending',
+    }[status];
+    const decision = metadata?.decision
+      || (accepted ? (result?.status === 'duplicate' ? 'duplicate' : 'accepted')
+        : statusDecision || 'unknown-pending');
+    const recovery = this._recoveryCycle;
+    const reset = inputType === 'keyboard' ? recovery?.keyboardReset : recovery?.mouseReset;
+    const cycleOwned = Boolean(recovery?.state === 'waiting' && reset
+      && inputIds.includes(reset.inputId) && this._sameRecoveryIdentity(recovery));
     this._recordInputTrace('ack', {
       eventId: null,
       inputType: metadata?.inputType || (ack?.inputType === 'command'
@@ -978,6 +1021,9 @@ const Input = {
       leaseEpoch: ack?.leaseEpoch,
       connectionAttemptId: ack?.connectionAttemptId || metadata?.connectionAttemptId
         || identity.connectionAttemptId,
+      receivingTransport: metadata?.receivingTransport,
+      decision,
+      cycleOwned,
       incidentEligible: false,
     });
     inputIds.forEach(id => this._unorderedTraceSends.delete(id));
@@ -1041,6 +1087,7 @@ const Input = {
 
   _recoverySnapshot() {
     const cycle = this._recoveryCycle || {};
+    const pending = this._transportContextRecoveryPending;
     return {
       state: safeDiagnosticEnum(cycle.state, INPUT_DIAGNOSTIC_RECOVERY_STATES, 'idle'),
       generation: safeDiagnosticInteger(cycle.generation),
@@ -1048,6 +1095,8 @@ const Input = {
       mouseConfirmed: cycle.mouseConfirmed === true,
       keyboardConfirmed: cycle.keyboardConfirmed === true,
       retryAvailable: cycle.retryAvailable === true,
+      contextRecoveryRequired: Boolean(pending),
+      pendingWithoutLease: Boolean(pending && !this.activeControlLease),
     };
   },
 
@@ -1114,6 +1163,7 @@ const Input = {
     // transport state can start a bounded dual-reset cycle.
     return this._reliableAckRecoveryPending
       || this._signalingInputResumePending
+      || Boolean(this._transportContextRecoveryPending)
       || surfaceUncertain
       || this._pendingMouseReset
       || this._desktopWriteRecovery?.state === 'reacquire-required'
@@ -1236,6 +1286,12 @@ const Input = {
     // remains uncertain instead of inheriting reset acknowledgement.
     this.mobileTextInputAdapter?.onTransportState('ready');
     this.mobileTextInputAdapter?.confirmEmptyContextRecovery?.();
+    if (this._transportContextRecoveryPending
+      && (this._transportContextRecoveryPending.leaseEpoch === null
+        || this._transportContextRecoveryPending.leaseEpoch === cycle.leaseEpoch)
+      && this._transportContextRecoveryPending.attemptId === cycle.attemptId) {
+      this._transportContextRecoveryPending = null;
+    }
     this._recordInputTrace('recovery', {
       inputType: 'control', action: 'recovery', state: 'recovered',
       reason: 'restore', generation: cycle.generation, source: cycle.source || 'recovery',
@@ -1287,11 +1343,19 @@ const Input = {
     return true;
   },
 
-  requestInputRecovery({ source } = {}) {
+  requestInputRecovery({ source, reason = null } = {}) {
     if (source !== 'auto' && source !== 'user') return false;
     if (!this.activeControlLease || !this._recoveryNeedsReset()) return false;
     const current = this._recoveryCycle;
-    if (current?.state === 'waiting') return false;
+    if (current?.state === 'waiting') {
+      // A user retry arriving after the transport seam already started the
+      // owned cycle is idempotent. It must not emit a second pair of resets,
+      // while callers still get a successful request result for that cycle.
+      return source === 'user'
+        && ['datachannel-unavailable', 'test-selected-channel'].includes(
+          this._transportContextRecoveryPending?.reason,
+        );
+    }
     if (source === 'auto' && this._recoveryAutoIdentity === this._recoveryIdentityKey()) return false;
     if (source === 'auto' && !this._canAutoRecover()) return false;
     // Mark the current lease/attempt as having spent its automatic budget for
@@ -1307,6 +1371,7 @@ const Input = {
       state: 'waiting',
       generation,
       reason: source === 'auto' ? 'automatic-recovery' : 'user-recovery',
+      triggerReason: typeof reason === 'string' ? reason : null,
       source,
       mouseConfirmed: false,
       keyboardConfirmed: false,
@@ -1338,8 +1403,14 @@ const Input = {
       this._pendingMouseResetId = this._recoveryCycle.mouseReset.inputId;
     }
 
-    const keyboardAccepted = Boolean(this.keyboardController?.reset?.(wireResetReason));
-    this._recoveryCycle.keyboardReset = keyboardAccepted ? this._captureKeyboardReset() : null;
+    // Claim a transport-owned reset already pending on the current socket.
+    // Calling controller.reset again here would create a second keyboard
+    // barrier and leave the first ACK without a recovery owner.
+    const existingKeyboard = current?.state === 'failed' ? null : this._captureKeyboardReset();
+    const keyboardAccepted = Boolean(existingKeyboard
+      || this.keyboardController?.reset?.(wireResetReason));
+    this._recoveryCycle.keyboardReset = existingKeyboard || (keyboardAccepted
+      ? this._captureKeyboardReset() : null);
     this._mobileResetPending = Boolean(this._recoveryCycle.keyboardReset);
     if (!this._recoveryCycle.mouseReset) {
       this._markRecoveryFailure('mouse-reset-send-failed');
@@ -1371,6 +1442,14 @@ const Input = {
     const keyboardPending = this.keyboardTransport?.connectionScopeChanged?.();
     if (keyboardPending || this._desktopWritePending.size) this._reliableAckRecoveryPending = true;
     const currentAttempt = attemptId || null;
+    if (this._transportContextRecoveryPending) {
+      this._transportContextRecoveryPending = {
+        ...this._transportContextRecoveryPending,
+        attemptId: currentAttempt,
+        leaseEpoch: Number.isInteger(this.activeControlLease?.leaseEpoch)
+          ? this.activeControlLease.leaseEpoch : this._transportContextRecoveryPending.leaseEpoch,
+      };
+    }
     if (this._recoveryCycle?.state !== 'waiting'
       || this._recoveryCycle.attemptId === currentAttempt) return false;
     this._invalidateRecoveryIdentity('attempt-changed');
@@ -1768,6 +1847,7 @@ const Input = {
     if (!options.deferTrace) {
       try { metadata = this.peekInputAckMetadata(ack, source); } catch (_) {}
     }
+    if (metadata && source?.transport) metadata.receivingTransport = source.transport;
     if (source) {
       const ids = ack?.inputIds || (ack?.inputId ? [ack.inputId] : []);
       const owned = ids.some(id => {
@@ -1782,7 +1862,8 @@ const Input = {
       });
       if (!owned) {
         const result = { status: 'stale' };
-        if (!options.deferTrace) this._recordInputAck('mouse', ack, result, metadata);
+        if (!options.deferTrace) this._recordInputAck('mouse', ack, result,
+          metadata ? { ...metadata, decision: 'source-mismatch' } : { decision: 'source-mismatch' });
         return result;
       }
     }
@@ -2218,10 +2299,12 @@ const Input = {
     const controlTransitioning = controlState === 'GRANTING' || controlState === 'REVOKING';
     const reacquireRequired = this._recoveryControlReacquireRequired === true;
     const recoveryContext = hasSessionContext && (waiting || failed);
+    const contextRecoveryPending = Boolean(this._transportContextRecoveryPending);
     const retainedDraftContext = Boolean(mobile.hasPending || mobile.composing || mobile.deliveryUncertain)
       && (contextBlocked || surfaceBlocked);
     const leaseRecoveryContext = hasSessionContext && reacquireRequired;
-    const show = recoveryContext || retainedDraftContext || leaseRecoveryContext;
+    const show = recoveryContext || (contextRecoveryPending && hasSessionContext)
+      || retainedDraftContext || leaseRecoveryContext;
     const failedReasonMessages = {
       'mouse-reset-send-failed': '鼠标状态复位发送失败，请点击“重试恢复”，或释放后重新获取控制。',
       'keyboard-reset-send-failed': '键盘状态复位发送失败，请点击“重试恢复”，或释放后重新获取控制。',
@@ -2245,6 +2328,8 @@ const Input = {
         : '控制已释放，请点击“请求控制”恢复输入。旧输入不会自动重发。')
       : waiting
       ? '正在安全复位输入，请稍候…'
+      : contextRecoveryPending && hasActiveControl
+        ? '输入传输已变化，等待当前控制上下文复位。'
       : failed
         ? failedReasonMessages[recovery.reason]
           || '输入恢复未确认，请点击“重试恢复”，或释放后重新获取控制。'
@@ -2263,8 +2348,9 @@ const Input = {
       renderKeyboardUi(noticeStatus || notice, {}, { 'aria-busy': String(waiting) });
     }
     if (retry) {
-      renderKeyboardUi(retry, { hidden: !hasActiveControl || !(waiting || failed || surfaceBlocked) });
-      renderKeyboardUi(retry, { disabled: !hasActiveControl || waiting || (!failed && !surfaceBlocked) });
+      const retryableContext = contextRecoveryPending && hasActiveControl;
+      renderKeyboardUi(retry, { hidden: !hasActiveControl || !(waiting || failed || surfaceBlocked || retryableContext) });
+      renderKeyboardUi(retry, { disabled: !hasActiveControl || waiting || (!failed && !surfaceBlocked && !retryableContext) });
     }
     if (control) {
       const canOfferControl = show && !draftBlocked && !mobile.composing;

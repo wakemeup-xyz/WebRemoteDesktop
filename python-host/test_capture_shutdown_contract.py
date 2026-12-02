@@ -1,6 +1,7 @@
 """Deterministic tests of actual capture lifecycle methods extracted by AST."""
 import ast
 import asyncio
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -117,6 +118,7 @@ def extracted_track(resource, *, on_start=None, on_join=None, to_thread=None):
         select_capture_monitor=lambda *args, **kw: {}, get_screeninfo_monitors=lambda: [],
         RtpFrameClock=lambda: None, ThreadPoolExecutor=FakeExecutor,
         threading=SimpleNamespace(Lock=Guard, Condition=Guard, Thread=FakeThread),
+        os=os,
         asyncio=SimpleNamespace(to_thread=to_thread or inline_to_thread, CancelledError=asyncio.CancelledError),
         time=SimpleNamespace(monotonic=lambda: 0, monotonic_ns=lambda: clock.now,
             thread_time_ns=lambda: 0, process_time_ns=lambda: 0, time=lambda: 0, sleep=sleep),

@@ -70,6 +70,7 @@
     if (!value || typeof value !== 'object') return null;
     const fields = ['supported', 'ackBudgetMs', 'pending', 'pendingAgeMs', 'lastAckAgeMs', 'lastAckRttMs',
       'maxAckRttMs', 'sent', 'acknowledged', 'timeouts', 'rejected', 'reason', 'lastFailureAgeMs', 'lastFailure',
+      'staleRejections', 'heartbeatScopeVersion', 'heartbeatScopeIdPresent',
       'consecutiveTimeouts', 'reconnectThreshold', 'currentScopeSequence', 'lastAcknowledgedSequence'];
     const values = {};
     for (const key of fields) { try { values[key] = value[key]; } catch (_) { values[key] = null; } }
@@ -86,12 +87,16 @@
         ? values.currentScopeSequence : null,
       lastAcknowledgedSequence: Number.isSafeInteger(values.lastAcknowledgedSequence) && values.lastAcknowledgedSequence >= 1
         ? values.lastAcknowledgedSequence : null,
+      heartbeatScopeVersion: values.heartbeatScopeVersion === 1 ? 1 : null,
+      heartbeatScopeIdPresent: typeof values.heartbeatScopeIdPresent === 'boolean' ? values.heartbeatScopeIdPresent : null,
       pending: typeof values.pending === 'boolean' ? values.pending : null,
       pendingAgeMs: duration('pendingAgeMs'), lastAckAgeMs: duration('lastAckAgeMs'),
       // ACK RTT includes scheduling, transport and Signal processing, not only network transit.
       lastAckRttMs: duration('lastAckRttMs', 2500), maxAckRttMs: duration('maxAckRttMs', 2500),
       sent: count('sent'), acknowledged: count('acknowledged'), timeouts: count('timeouts'), rejected: count('rejected'),
-      reason: ['none', 'sent', 'acknowledged', 'ack-timeout', 'rejected'].includes(values.reason) ? values.reason : null };
+      staleRejections: count('staleRejections'),
+      reason: ['none', 'sent', 'acknowledged', 'ack-timeout', 'rejected', 'stale-rejection', 'legacy-unscoped-rejection'].includes(values.reason)
+        ? values.reason : null };
     if (includeFailure && values.lastFailure && typeof values.lastFailure === 'object') {
       result.lastFailureAgeMs = duration('lastFailureAgeMs');
       result.lastFailure = sanitizeControlHeartbeat(values.lastFailure, false);

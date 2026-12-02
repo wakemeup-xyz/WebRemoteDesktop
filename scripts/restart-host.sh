@@ -11,6 +11,7 @@ source "$PROJECT_DIR/scripts/lib-host-launchctl.sh"
 source "$PROJECT_DIR/scripts/lib-safe-wrd.sh"
 
 echo "=== Restarting host launchagent ==="
+echo "host_lifecycle event=restart-requested supervisor=helper pid=$$ reason=explicit-local-restart" >> "$LOG_FILE"
 if wrd_host_launchctl_restart; then
     rm -f "$PID_FILE"
     rm -f "$SAFE_PID_FILE"

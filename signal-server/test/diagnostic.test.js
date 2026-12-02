@@ -171,6 +171,8 @@ test('diagnostic reason sanitizer keeps finite reset ACK values and rejects cana
         { stage: 'recovery', inputType: 'control', action: 'recovery', state: 'failed', reason: 'blocked' },
         { stage: 'recovery', inputType: 'control', action: 'recovery', state: 'failed', reason: 'revoked' },
         { stage: 'recovery', inputType: 'control', action: 'recovery', state: 'failed', reason: 'ready' },
+        { stage: 'ack', inputType: 'keyboard', action: 'reset', receivingTransport: 'datachannel', decision: 'mirror-not-authorized', cycleOwned: true },
+        { stage: 'ack', inputType: 'keyboard', action: 'reset', receivingTransport: 'private', decision: 'private', cycleOwned: 'true' },
         { stage: 'recovery', inputType: 'control', action: 'recovery', state: 'failed', reason: 'keyboard-reset-ack-unsupported-code:CANARY' },
         { stage: 'recovery', inputType: 'control', action: 'recovery', state: 'failed', reason: { value: 'blocked' } },
         { stage: 'recovery', inputType: 'control', action: 'recovery', state: 'failed', reason: ['blocked'] },
@@ -179,8 +181,16 @@ test('diagnostic reason sanitizer keeps finite reset ACK values and rejects cana
   });
   assert.deepEqual(clean.inputTrace.events.map((event) => event.reason ?? null), [
     'keyboard-reset-ack-unsupported-code', 'mouse-reset-ack-invalid-input',
-    'keyboard-reset', 'blocked', 'revoked', 'ready', null, null, null,
+    'keyboard-reset', 'blocked', 'revoked', 'ready', null, null, null, null, null,
   ]);
+  const ack = clean.inputTrace.events[6];
+  assert.equal(ack.receivingTransport, 'datachannel');
+  assert.equal(ack.decision, 'mirror-not-authorized');
+  assert.equal(ack.cycleOwned, true);
+  const invalidAck = clean.inputTrace.events[7];
+  assert.equal(Object.hasOwn(invalidAck, 'receivingTransport'), false);
+  assert.equal(Object.hasOwn(invalidAck, 'decision'), false);
+  assert.equal(Object.hasOwn(invalidAck, 'cycleOwned'), false);
 });
 
 test('diagnostic ingestion strips nested input secrets but preserves final gate and bounded trace counters', () => {
