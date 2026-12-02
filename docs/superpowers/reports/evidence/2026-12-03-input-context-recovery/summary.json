@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "observedAt": "2026-12-02T18:03:13Z",
+  "observedAt": "2026-12-02T21:34:03Z",
   "source": "scripts/runtime_reliability_acceptance_final.py",
   "formalEntryProbe": {
     "url": "https://link.stockhub.wiki",
@@ -61,7 +61,32 @@
       "status": "NOT RUN"
     },
     "9D_formal_entry": {
-      "status": "BLOCKED"
+      "status": "BLOCKED",
+      "note": "Automation gate used local protocol origin; separate formalEntryProbe for https://link.stockhub.wiki passed HTML/resource/auth/API checks."
+    },
+    "9D_formal_tunnel_3h_continuity": {
+      "status": "PASS",
+      "requestedSeconds": 10800,
+      "elapsedSeconds": 10800.157,
+      "samples": 10801,
+      "missingSamples": 0,
+      "lateSamples": 0,
+      "failedObservations": 0,
+      "identityChangeObservations": 0,
+      "pathChangeObservations": 0,
+      "failure": null,
+      "firstDisconnectEvent": null,
+      "maxObservedNoProgressMs": 1781.5,
+      "frameEvidence": "image-load-event-not-optical-presentation",
+      "activeControl": "NOT_RUN",
+      "physicalDisplay": "NOT_RUN",
+      "visibleEffect": "NOT_RUN",
+      "lifecycle": {
+        "captureStatus": "ok",
+        "writeStatus": "ok",
+        "cleanupStatus": "api-finished-exit-unknown",
+        "ownedProcessExitEvidence": "not-observed"
+      }
     }
   },
   "limits": [
@@ -69,6 +94,6 @@
     "os-reserved",
     "reset-fault-injection",
     "safe-quick-tunnel",
-    "three-hour-session"
+    "active-control-session"
   ]
 }

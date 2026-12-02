@@ -44,10 +44,12 @@
 - 物理键盘按键、OS 保留键和真实显示器可见效果没有自动化证据，保持 `NOT RUN`。
 - reset blocked fault injection 没有安全运行时 fault hook，保持 `NOT RUN`。
 - safe quick tunnel 文件缺失，safe URL 验收保持 `NOT RUN`，没有重建 tunnel。
-- 3 小时长会话没有在本轮执行。当前结果证明了代码套件、部署后健康、浏览器协议短测和正式入口授权探针，不能替代该长会话门槛。
+- 没有单独运行 30 分钟含业务按键/鼠标动作的控制会话；3 小时会话保持了 active lease 和 `inputAllowed=true`，但只做被动连续性观察。
+- 正式固定入口 tunnel 模式 3 小时连续性会话已完成并通过：`10800.157s`、`10801` 个样本、`missingSamples=0`、`lateSamples=0`、`failedObservations=0`、`identityChangeObservations=0`、`failure=null`、`firstDisconnectEvent=null`。最终样本保持 `scopeStable=true`、`socketConnected=true`、`inputAllowed=true`、`recoveryState=idle`、`blockedReasons=[]`；`maxObservedNoProgressMs=1781.5`，证据类型为 `image-load-event-not-optical-presentation`。
+- 该会话的 lifecycle capture/write 均为 `ok`，浏览器关闭和 manager stop 均为 `ok`；采样诊断 ring 按设计有界，`coverageStatus=partial`、`missingReferences=1`、`droppedEvents=101200`，不计为采样失败。`activeControl`、`physicalDisplay`、真实可见效果仍为 `NOT RUN`。
 
 ## Review 结论
 
 代码 review 重点检查了旧 rejection 的 successor scope 隔离、DataChannel reset 的 pending ownership、无租约恢复、双 ACK 完成边界、ACK source 脱敏和 Host 生命周期日志。实施中发现并修正了两个问题。服务器必须在旧 attempt rejection 时仍回显原请求 scope，部分 scoped rejection 必须 fail-closed。当前相关测试已覆盖这两个回归。
 
-当前实现已部署到本地运行链路并通过短时受控验收。长会话、物理输入和显示效果仍按计划保持未完成状态。
+当前实现已部署到本地运行链路并通过短时受控验收与正式固定入口 3 小时连续性门槛。物理输入、OS 保留键、真实显示效果、reset-blocked fault injection 和 safe quick tunnel 仍保持 `NOT RUN`；这些限制已单独记录，不能用被动连续性证据替代。

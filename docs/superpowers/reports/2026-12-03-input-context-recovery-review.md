@@ -4,7 +4,7 @@
 
 ## Review 范围
 
-仓库 review anchor 从 `76458620358652ce333be58ad547fd048c41b064` 开始，当前提交为 `167656dc56f47679fa43c3729c46555fe451f571`。本次重点审查最近的输入上下文整改提交 `66c82da`、`934af0e`、`f78297b` 和 `167656d`，并核对其依赖的 Signal、Viewer、Host 生命周期和诊断代码。
+仓库 review anchor 从 `76458620358652ce333be58ad547fd048c41b064` 开始，代码提交为 `167656dc56f47679fa43c3729c46555fe451f571`。该范围包含大量更早的历史提交；本次按用户当前问题聚焦审查输入上下文整改提交 `66c82da`、`934af0e`、`f78297b` 和 `167656d`，以及其依赖的 Signal、Viewer、Host 生命周期和诊断代码。与本问题无关的历史提交没有重新逐个审查，覆盖边界保持明确。
 
 ## Findings
 
@@ -25,7 +25,7 @@
 
 Signal/Viewer、Input/recovery、diagnostic、transport、Python Host、LaunchAgent 脚本测试和 Web 构建均通过；本地 Signal/Host 重载后健康检查通过，正式固定入口 HTML、资源、登录和授权 API 探针通过。
 
-3 小时正式入口连续性会话在 review 时尚未结束。物理键盘、OS 保留键、真实显示效果、reset-blocked fault injection 和 safe quick tunnel 没有自动化证据，不能宣布完整 Phase 7 关闭。
+正式固定入口 3 小时连续性会话已通过：`10800.157s`、`10801` 个样本、`missingSamples=0`、`failedObservations=0`、`identityChangeObservations=0`、`failure=null`、`firstDisconnectEvent=null`。其证据仍是 `image-load-event-not-optical-presentation`，所以物理键盘、OS 保留键、真实显示效果、reset-blocked fault injection 和 safe quick tunnel 没有自动化证据，仍不能把这些项目写成通过。
 
 ## 最近 48 小时日志复核
 
@@ -37,4 +37,4 @@ Signal/Viewer、Input/recovery、diagnostic、transport、Python Host、LaunchAg
 
 ## 结论
 
-提交级 review 结论为 **代码整改通过，运行关闭条件仍部分开放**。后续只需等待长会话最终结果，并把结果写回执行报告；未运行门槛保持明确的 `NOT RUN`，不能以短测结果覆盖。
+提交级 review 结论为 **代码整改和正式入口 3 小时连续性通过，运行关闭仍保留明确的 `NOT RUN` 边界**。未运行门槛不能以短测或被动连续性结果覆盖。

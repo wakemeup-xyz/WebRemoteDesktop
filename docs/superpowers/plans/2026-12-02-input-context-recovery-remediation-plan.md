@@ -1,6 +1,6 @@
 # 输入上下文恢复与连接稳定性整改执行计划
 
-> 状态为实现完成、运行验收部分完成。Phase 0–5 的代码与离线回归已通过，Phase 6 已完成本地重载、正式固定入口健康/鉴权探针和短时浏览器协议验收；正式入口 3 小时连续性会话正在运行。物理键盘、OS 保留键、真实显示效果、reset fault injection 和 safe quick tunnel 仍保持 `NOT RUN`，不能用短时协议测试替代。执行记录见 [2026-12-03 执行记录](../reports/2026-12-03-input-context-recovery-execution.md)。
+> 状态为代码整改完成、核心运行验收通过，仍保留明确的未运行边界。Phase 0–5 的代码与离线回归已通过，Phase 6 已完成本地重载、正式固定入口健康/鉴权探针、短时浏览器协议验收和正式入口 3 小时连续性会话；物理键盘、OS 保留键、真实显示效果、reset fault injection 和 safe quick tunnel 仍保持 `NOT RUN`，不能用被动连续性证据替代。执行记录见 [2026-12-03 执行记录](../reports/2026-12-03-input-context-recovery-execution.md)。
 
 ## 目标
 

@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "source": "scripts/passive_session_soak.py",
+  "origin": "https://link.stockhub.wiki",
+  "mode": "tunnel",
+  "originClass": "formal",
+  "status": "PASS",
+  "requestedSeconds": 10800,
+  "elapsedSeconds": 10800.157,
+  "samples": 10801,
+  "missingSamples": 0,
+  "lateSamples": 0,
+  "failedObservations": 0,
+  "identityChangeObservations": 0,
+  "pathChangeObservations": 0,
+  "failure": null,
+  "firstDisconnectEvent": null,
+  "maxObservedNoProgressMs": 1781.5,
+  "progressAfterBaseline": true,
+  "frameEvidence": "image-load-event-not-optical-presentation",
+  "activeControl": "NOT_RUN",
+  "physicalDisplay": "NOT_RUN",
+  "visibleEffect": "NOT_RUN",
+  "inputGateFinal": {
+    "allowed": true,
+    "socketConnected": true,
+    "hasActiveControl": true,
+    "hasInputLease": true,
+    "recoveryState": "idle",
+    "blockedReasons": [],
+    "scopeStable": true
+  },
+  "lifecycle": {
+    "captureStatus": "ok",
+    "writeStatus": "ok",
+    "cleanupStatus": "api-finished-exit-unknown",
+    "ownedProcessExitEvidence": "not-observed"
+  },
+  "diagnosticCoverage": {
+    "status": "partial",
+    "missingReferences": 1,
+    "droppedEvents": 101200,
+    "note": "bounded diagnostic ring eviction; sampling did not miss or fail"
+  }
+}
