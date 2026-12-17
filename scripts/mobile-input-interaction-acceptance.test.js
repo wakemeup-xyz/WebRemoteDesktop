@@ -34,6 +34,7 @@ test('offline acceptance CLI writes safe scenario summaries without secrets or p
   assert.equal(artifact.browser, 'chromium');
   assert.ok(Array.isArray(artifact.scenarios));
   const requiredScenarios = [
+    'surface-confirmation-gate',
     'recovery-layout',
     'retry-button',
     'trace-observability',
@@ -56,13 +57,28 @@ test('offline acceptance CLI writes safe scenario summaries without secrets or p
     assert.equal(typeof scenario.name, 'string');
     const serialized = JSON.stringify(scenario);
     assert.doesNotMatch(serialized, /VIEWER_ACCESS_PASSWORD|WRD_TERMINAL_ADMIN_PASSWORD|password|token|secret/i);
-    assert.doesNotMatch(serialized, /hello|world|abc|clipboard|clientX|clientY/i);
+    assert.doesNotMatch(serialized, /hello|world|abc|clipboard|clientX|clientY|OFFLINE_MODAL_COMPOSITION_CANARY/i);
     assert.doesNotMatch(serialized, /\bKey[A-Z]\b/);
   }
   assert.ok(artifact.scenarios.every((scenario) => scenario.status === 'PASS'));
   assert.ok(artifact.scenarios.every((scenario) => Object.keys(scenario.checks).length > 0));
   assert.ok(artifact.scenarios.every((scenario) =>
     Object.values(scenario.checks).every((check) => check === true)));
+  const checks = name => artifact.scenarios.find(scenario => scenario.name === name).checks;
+  assert.equal(checks('surface-confirmation-gate').lateAckCannotUnlock, true);
+  assert.equal(checks('surface-confirmation-gate').ownedResetsRestoreSurface, true);
+  assert.equal(checks('retry-button').retryEmitsExactlyTwoResets, true);
+  assert.equal(checks('retry-button').lostResetRequiresFreshLease, true);
+  assert.equal(checks('retry-button').lateResetCannotRestoreExpiredLease, true);
+  assert.equal(checks('blocked-gate-incident').resyncBlocksWritesAndDrafts, true);
+  assert.equal(checks('blocked-gate-incident').resyncRestoresWithoutReplay, true);
+  assert.equal(checks('modal-composition-trace').compositionThenSubmitDoesNotDuplicate, true);
+  assert.equal(checks('browser-signal-ingestion').acceptedSendsCorrelated, true);
+  assert.equal(checks('browser-signal-ingestion').rawAttemptRemoved, true);
+  assert.equal(checks('browser-signal-ingestion').currentDiagnosticEnvelope, true);
+  for (const name of ['timeout-incident-eligibility', 'deferred-incident-eligibility', 'release-ack-loss']) {
+    assert.equal(artifact.scenarios.find(scenario => scenario.name === name).counts.incidents, 3);
+  }
   assert.deepEqual(artifact.network, {
     requests: 0,
     sensitivePayloads: 0,

@@ -58,16 +58,16 @@
     'pointer-up-failed', 'deactivated', 'datachannel-available', 'datachannel-unavailable',
     'lease-changed', 'lease-rebind', 'attempt-changed', 'transport-change', 'manual', 'sequence-gap',
     'unsupported-viewport', 'mouse-reset', 'up-send-failed', 'late-ack', 'context-invalidated',
-    'input-ack-timeout', 'automatic-recovery', 'user-recovery', 'recovery-timeout',
+    'input-ack-timeout', 'automatic-recovery', 'user-recovery', 'recovery-timeout', 'input-capacity',
     'mouse-reset-send-failed', 'keyboard-reset-send-failed', 'mouse-reset-retry-failed',
     'batch-failed', 'reacquire-required', 'reset', 'keyboard-reset', 'active', 'inactive', 'blocked',
     'revoked', 'ready', 'focus', 'blur', 'pause', 'resume', 'draft', 'composition', 'retry', 'discard',
     'surface-restore', 'input-gate-unexpected',
     'control-lost', 'disconnect', 'unbind', 'validate-reentry', 'map-reentry', 'nested-reset',
-    'outer-reset', 'test-reset', 'input-recovery-timeout', 'down-ack-timeout', 'up-ack-timeout',
+    'outer-reset', 'test-reset', 'input-recovery-timeout', 'input-recovery-capacity', 'down-ack-timeout', 'up-ack-timeout',
     'connection-attempt-changed',
     'datachannel-open', 'datachannel-close', 'datachannel-error', 'manual-pause', 'user-idle', 'page-hidden',
-    'surface-ack-timeout',
+    'surface-ack-timeout', 'lease-expired', 'unauthorized', 'wrong-attempt', 'dc-closed',
   ]);
   const HEX_HASH = /^[0-9a-f]{16}$/;
   const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
@@ -255,7 +255,7 @@
         'status', 'seq', 'appliedSeq', 'leaseEpoch', 'connectionAttemptId', 'inputIdHash', 'inputIdCount',
         'clientRttMs', 'focusKind', 'visibility', 'state', 'source', 'generation', 'gateAllowed',
         'surfaceState', 'recoveryState', 'pendingMouseReset', 'desktopWriteRecoveryState',
-        'receivingTransport', 'decision', 'cycleOwned',
+        'receivingTransport', 'decision', 'cycleOwned', 'wireAccepted',
       ]) {
         if (Object.prototype.hasOwnProperty.call(event, key)) copy[key] = event[key];
       }
@@ -372,6 +372,7 @@
       const decision = safeEnum(source.decision, ACK_DECISIONS);
       if (decision) event.decision = decision;
       if (typeof source.cycleOwned === 'boolean') event.cycleOwned = source.cycleOwned;
+      if (typeof source.wireAccepted === 'boolean') event.wireAccepted = source.wireAccepted;
       if (typeof source.accepted === 'boolean') event.accepted = source.accepted;
       const reason = safeReason(source.reason);
       if (reason) event.reason = reason;
@@ -523,6 +524,35 @@
       return found;
     }
 
+    // Only retire diagnostics for confirmed reset failures. This never
+    // settles the business ledger or manufactures a Host acknowledgement.
+    function cancelResets(request, wholeLease) {
+      const { leaseEpoch, connectionAttemptId, inputId, inputType, seq, reason } = request || {};
+      if (!Number.isSafeInteger(leaseEpoch) || leaseEpoch < 0 || !safeId(connectionAttemptId)) return 0;
+      if (wholeLease) {
+        if (reason !== 'lease-expired') return 0;
+      } else if (!safeId(inputId) || !Number.isSafeInteger(seq)
+        || !['keyboard', 'mouse', 'pointer'].includes(inputType)
+        || !['unauthorized', 'wrong-attempt'].includes(reason)) return 0;
+      const kind = type => type === 'mouse' ? 'pointer' : type;
+      let cancelled = 0;
+      for (const [id, waiter] of ackRecords) {
+        if (waiter.action !== 'reset' || waiter.leaseEpoch !== leaseEpoch
+          || waiter.connectionAttemptId !== connectionAttemptId) continue;
+        if (!wholeLease && (id !== inputId || waiter.seq !== seq || kind(waiter.inputType) !== kind(inputType))) continue;
+        ackRecords.delete(id);
+        cancelled++;
+        const event = normalizeEvent('recovery', {
+          action: 'reset', inputType: waiter.inputType, seq: waiter.seq, leaseEpoch,
+          connectionAttemptId, reason, status: wholeLease ? 'revoked' : 'rejected', accepted: false,
+        });
+        addHashToEvent(event, [id]);
+        append(event);
+      }
+      if (cancelled) scheduleDeadlineTimer();
+      return cancelled;
+    }
+
     function addHashToEvent(event, inputIds) {
       if (!inputIds.length) return;
       event.inputIdCount = inputIds.length;
@@ -578,9 +608,13 @@
           if (matching.length) {
             const rtt = matching.reduce((smallest, item) => Math.min(smallest, current - item.createdAt), Infinity);
             if (Number.isFinite(rtt)) event.clientRttMs = Math.max(0, Math.min(MAX_ACK_RETENTION_MS, Math.round(rtt * 100) / 100));
-            matching.forEach((item) => {
-              for (const [inputId, candidate] of ackRecords) if (candidate === item) ackRecords.delete(inputId);
-            });
+            // An ACK from another channel or generation is not a response
+            // from this waiter's owner. Keep measuring the real response.
+            if (!['source-mismatch', 'mirror-not-authorized', 'old-socket', 'old-attempt'].includes(event.decision)) {
+              matching.forEach((item) => {
+                for (const [inputId, candidate] of ackRecords) if (candidate === item) ackRecords.delete(inputId);
+              });
+            }
           }
           counters.pendingAckCount = pendingAckCount();
           scheduleDeadlineTimer();
@@ -630,7 +664,9 @@
       counters.pendingAckCount = 0;
     }
 
-    return { record, snapshot, dispose };
+    return { record, snapshot, dispose,
+      cancelInputReset: request => cancelResets(request, false),
+      cancelLeaseResets: request => cancelResets(request, true) };
   }
 
   return { create };

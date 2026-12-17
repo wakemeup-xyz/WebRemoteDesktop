@@ -214,6 +214,43 @@ test('keeps the trace ring at 256 entries and the serialized snapshot under 64 K
   assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= 64 * 1024);
 });
 
+test('confirmed revocation only retires reset waiters in the exact request or lease scope', async () => {
+  let now = 1000, tick;
+  const incidents = [];
+  const trace = requireCollector().create({ now: () => now, hashInputIds,
+    setTimeoutFn(fn) { tick = fn; return 1; }, clearTimeoutFn() { tick = null; },
+    onIncident: reason => incidents.push(reason) });
+  const scope = { leaseEpoch: 4, connectionAttemptId: 'attempt-a' };
+  const send = (inputId, fields = {}) => trace.record('transport-send', {
+    ...scope, seq: 2, inputType: 'keyboard', action: 'reset', accepted: true, inputIds: [inputId], ...fields,
+  });
+  send('RESET_CANARY');
+  send('MOUSE_CANARY', { inputType: 'pointer' });
+  send('NEXT_CANARY', { leaseEpoch: 5 });
+  send('OTHER_CANARY', { connectionAttemptId: 'attempt-b' });
+  send('KEY_CANARY', { action: 'key' });
+  const rejected = { ...scope, seq: 2, inputType: 'keyboard', inputId: 'RESET_CANARY', reason: 'unauthorized' };
+  for (const invalid of [{ inputId: 'KEY_CANARY' }, { seq: 3 }, { inputType: 'mouse' },
+    { leaseEpoch: 5 }, { connectionAttemptId: 'attempt-b' }, { reason: 'CANARY' }]) {
+    assert.equal(trace.cancelInputReset({ ...rejected, ...invalid }), 0);
+  }
+  assert.equal(trace.cancelInputReset(rejected), 1);
+  assert.equal(trace.cancelInputReset(rejected), 0);
+  assert.equal(trace.cancelLeaseResets({ leaseEpoch: 4, reason: 'lease-expired' }), 0);
+  assert.equal(trace.cancelLeaseResets({ ...scope, reason: 'lease-expired' }), 1);
+  assert.equal(trace.snapshot().counters.pendingAckCount, 3);
+  now += 3100;
+  tick();
+  await settleHashes(trace);
+  const snapshot = trace.snapshot();
+  assert.equal(snapshot.counters.ackTimeoutCount, 3);
+  assert.deepEqual(incidents, ['input-ack-timeout']);
+  assert.deepEqual(snapshot.events.filter(e => e.stage === 'recovery').map(e => [e.status, e.reason]),
+    [['rejected', 'unauthorized'], ['revoked', 'lease-expired']]);
+  assert.doesNotMatch(JSON.stringify(snapshot), /CANARY/);
+  trace.dispose();
+});
+
 test('limits reliable ACK waiters and preserves late classification beside receiver outcome', () => {
   let now = 1000;
   let nextTimerId = 0;

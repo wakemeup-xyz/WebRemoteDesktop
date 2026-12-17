@@ -178,6 +178,43 @@ test('confirmed heartbeat capability repairs an open but stalled uplink before l
   assert.equal(h.viewer.controlState.lease.leaseId, h.grant.leaseId);
 });
 
+test('heartbeat evidence separates scheduling delays, page visibility and queuing without retaining packets', () => {
+  const h = fixture({ dropHeartbeat: true });
+  h.advance(2500);
+  const first = h.viewer.getControlHeartbeatSnapshot().lastFailure;
+  assert.equal(first.sendGapMs, null);
+  assert.equal(first.tickDelayMs, null);
+  assert.equal(first.sendBufferedBytes, null);
+  const engine = h.client.io.engine;
+  engine.writeBuffer = [{ data: 'PRIVATE_PACKET_CANARY' }];
+  engine.transport = { name: 'websocket', ws: { bufferedAmount: 222 } };
+  h.context.document.hidden = true;
+  h.context.performance.now = () => h.now() + 400;
+  h.advance(500);
+  const current = h.viewer.getControlHeartbeatSnapshot();
+  assert.equal(current.hiddenAtSend, true);
+  assert.equal(current.sendGapMs, 3400);
+  assert.equal(current.tickDelayMs, 400);
+  assert.equal(current.sendTransport, 'websocket');
+  assert.equal(current.sendQueuedPackets, 1);
+  assert.equal(current.sendBufferedBytes, 222);
+  engine.writeBuffer.push({});
+  engine.transport.ws.bufferedAmount = 333;
+  h.context.performance.now = () => h.now() + 500;
+  h.advance(2500);
+  const failure = h.viewer.getControlHeartbeatSnapshot().lastFailure;
+  assert.equal(failure.hiddenAtTimeout, true);
+  assert.equal(failure.timeoutDelayMs, 100);
+  assert.equal(failure.timeoutQueuedPackets, 2);
+  assert.equal(failure.timeoutBufferedBytes, 333);
+  assert.equal(failure.sendBufferedBytes, 222);
+  assert.doesNotMatch(JSON.stringify(failure), /PRIVATE_PACKET_CANARY/);
+  assert.equal(h.engineCloses(), 0);
+  Object.defineProperty(engine, 'writeBuffer', { get() { throw Error('observer unavailable'); } });
+  h.advance(3000);
+  assert.equal(h.viewer.getControlHeartbeatSnapshot().lastFailure.currentScopeSequence, 3);
+});
+
 test('non-draining Engine.IO write buffer cannot trap heartbeat recovery in graceful closing', () => {
   const h = fixture({ dropHeartbeat: true, bufferedEngine: true });
   h.advance(5500);

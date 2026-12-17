@@ -140,6 +140,43 @@ test('active lease remains rebindable beyond the 12s heartbeat TTL during the 30
   assert.equal(replacement.sent.some(e => e.event === 'control-grant'), true);
 });
 
+for (const reload of [true, false]) {
+  test(`same tab during disconnect grace: ${reload ? 'new page needs a new lease' : 'lost welcome keeps original admission'}`, () => {
+    const h = fixture();
+    const session = 'session-shared-tab';
+    const a = h.manual('before', session);
+    h.grant(a);
+    const prior = h.lease.getActiveLease(a.id);
+    a.trigger('connection-attempt-bind', { ...prior, connectionAttemptId: 'before-reload', connectionAttemptSequence: 5 });
+    assert.equal(a.sent.at(-1).event, 'connection-attempt-bound');
+    a.disconnect();
+    const b = reload ? h.manual('after', session) : h.viewer('after', session, a.handshake.auth.viewerAdmission);
+    const rebinds = h.host.sent.filter(e => e.event === 'viewer-session-rebind');
+    assert.equal(rebinds.length, reload ? 0 : 1);
+    if (!reload) {
+      assert.equal(admissionOf(b).generation, admissionOf(a).generation);
+      assert.equal(rebinds[0].data.leaseEpoch, prior.leaseEpoch);
+      return;
+    }
+    assert.notEqual(admissionOf(b).generation, admissionOf(a).generation);
+    assert.equal(h.lease.snapshot().state, 'REVOKING');
+    b.trigger('control-acquire', { requestId: 'early' });
+    assert.equal(b.sent.some(e => e.event === 'control-grant'), false);
+    const reset = h.host.sent.filter(e => e.event === 'control-transition').at(-1);
+    h.host.trigger('control-transition-ack', { leaseEpoch: reset.data.leaseEpoch, status: 'applied' });
+    h.grant(b);
+    const active = h.lease.getActiveLease(b.id);
+    assert.ok(active.leaseEpoch > prior.leaseEpoch);
+    const attempt = { ...active, connectionAttemptId: 'after-reload', connectionAttemptSequence: 1 };
+    b.trigger('connection-attempt-bind', attempt);
+    assert.equal(b.sent.at(-1).event, 'connection-attempt-bound');
+    let answer;
+    b.listeners('control-heartbeat')[0]({ ...attempt, heartbeatAckVersion: 1, heartbeatSeq: 1,
+      heartbeatScopeVersion: 1, heartbeatScopeId: 'a'.repeat(32) }, ack => { answer = ack; });
+    assert.equal(answer?.status, 'accepted');
+  });
+}
+
 test('explicit B replaces A but cannot acquire before the reset barrier', () => {
   const h = fixture(); const a = h.manual('a', 'session-alpha'); h.grant(a);
   const b = h.manual('b', 'session-bravo');

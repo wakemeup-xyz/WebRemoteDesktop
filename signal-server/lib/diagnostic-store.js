@@ -3,7 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { sanitizeControlHeartbeat, sanitizeDiagnosticAdmission } = require('../../web-client/js/runtime-diagnostic');
+const { sanitizeControlHeartbeat, sanitizeDiagnosticAdmission, compactResetTrace,
+  compactRecoveryFlags, diagnosticReportReason } = require('../../web-client/js/runtime-diagnostic');
 const DAY = 86400000;
 const RECEIPT_TTL_MS = DAY;
 const RECEIPT_MAX_ENTRIES = 10000;
@@ -218,6 +219,9 @@ function createDiagnosticStore({dir=getDiagDir(),now=Date.now,retention={}}={}) 
   function summaryRow(entry) {
     const r=entry.report;
     const metrics=r.latency?.metrics;
+    const recovery = compactRecoveryFlags(r.inputState?.recovery);
+    const resetTrace = Array.isArray(r.inputTrace?.events)
+      ? r.inputTrace.events.slice(-256).map(compactResetTrace).filter(Boolean).slice(-4) : [];
     const inputTraceLoss=Object.fromEntries(TRACE_LOSS_FIELDS.map(key => [key, knownCount(r.inputTraceLoss?.[key] ?? r.inputTrace?.counters?.[key])]));
     const summaryGapCount=knownCount(r.summaryGapCount ?? r.summaryGaps?.count ?? r.coverage?.summaryGapCount);
     const ringDropCount=knownCount(r.ringDropCount ?? r.ringDropped ?? r.heartbeat?.ringDropped);
@@ -230,7 +234,9 @@ function createDiagnosticStore({dir=getDiagDir(),now=Date.now,retention={}}={}) 
         monotonicMs:typeof r.captured?.monotonicMs==='number' && Number.isFinite(r.captured.monotonicMs) && r.captured.monotonicMs>=0?r.captured.monotonicMs:null,
         bootIdHash:digest(r.captured?.bootIdHash)},
       build:{id:digest(r.build?.id),builtAt:Number.isSafeInteger(r.build?.builtAt) && r.build.builtAt>=0?r.build.builtAt:(time(r.build?.builtAt)===null?null:r.build.builtAt)},
-      reason:enumValue(r.reason || r.traceSummary?.reason,['manual','signal-connect-error','negotiation-timeout','input-ack-timeout','recovery-failed','pc-failed','pc-disconnected','ice-disconnected','dc-error','dc-stuck','direct-failed-suggest-relay','relay-failed-suggest-tunnel']),
+      reason:diagnosticReportReason(r.reason || r.traceSummary?.reason),
+      ...(recovery ? { recovery } : {}),
+      ...(resetTrace.length ? { resetTrace } : {}),
       state:enumValue(r.inputState?.gate?.runtimePhase,['active','suspending','suspended','resuming']),
       mode:enumValue(r.mode,['auto','direct','relay','tunnel','stun','turn']),
       // The durable daily summary outlives raw eviction. Keep only measured

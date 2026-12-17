@@ -1,7 +1,7 @@
 const { createDiagnosticStore, getDiagDir } = require('./diagnostic-store');
 const { loadConfig } = require('./config');
 const { sanitizeDataChannelWatchdog, sanitizeSignalingFailure, sanitizeControlHeartbeat,
-  sanitizeDiagnosticAdmission } = require('../../web-client/js/runtime-diagnostic');
+  sanitizeDiagnosticAdmission, diagnosticReportReason } = require('../../web-client/js/runtime-diagnostic');
 
 const { LATENCY_METRIC_NAMES } = require('../../web-client/js/latency-monitor');
 const crypto = require('node:crypto');
@@ -166,7 +166,7 @@ function redactRuntimeDiagnostic(payload) {
   const captured = payload.captured || {};
   const wallTime = typeof captured.wallTime === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(captured.wallTime) ? captured.wallTime : null;
   const clean = { type: 'connection-diagnostic', schemaVersion: 3, diagnosticId: digestValue(payload.diagnosticId),
-    reason: safeReason(payload.reason) || safeEnum(payload.reason, new Set(['pc-failed', 'pc-disconnected', 'ice-disconnected', 'dc-error', 'dc-stuck', 'negotiation-timeout', 'manual'])),
+    reason: diagnosticReportReason(payload.reason) || safeReason(payload.reason),
     trigger: safeEnum(payload.trigger, new Set(['manual', 'auto-failure'])) || 'manual',
     connectionAttemptId: hashIdentity(payload.connectionAttemptId), browserSessionId: hashIdentity(payload.browserSessionId),
     mode: safeEnum(payload.mode, new Set(['auto', 'direct', 'relay', 'tunnel', 'stun', 'turn'])),
@@ -274,15 +274,16 @@ const INPUT_DIAGNOSTIC_REASONS = new Set([
   'pointer-up-failed', 'deactivated', 'datachannel-available', 'datachannel-unavailable',
   'lease-changed', 'lease-rebind', 'attempt-changed', 'transport-change', 'manual', 'sequence-gap',
   'unsupported-viewport', 'mouse-reset', 'up-send-failed', 'late-ack', 'context-invalidated',
-  'input-ack-timeout', 'automatic-recovery', 'user-recovery', 'recovery-timeout',
+  'input-ack-timeout', 'automatic-recovery', 'user-recovery', 'recovery-timeout', 'input-capacity',
   'mouse-reset-send-failed', 'keyboard-reset-send-failed', 'mouse-reset-retry-failed',
   'batch-failed', 'reacquire-required', 'reset', 'keyboard-reset', 'active', 'inactive', 'blocked',
   'revoked', 'ready', 'focus', 'blur', 'pause', 'resume', 'draft', 'composition', 'retry', 'discard',
   'surface-restore', 'input-gate-unexpected',
   'control-lost', 'disconnect', 'unbind', 'validate-reentry', 'map-reentry', 'nested-reset',
-  'outer-reset', 'test-reset', 'input-recovery-timeout', 'down-ack-timeout', 'up-ack-timeout',
+  'outer-reset', 'test-reset', 'input-recovery-timeout', 'input-recovery-capacity', 'down-ack-timeout', 'up-ack-timeout',
   'connection-attempt-changed', 'datachannel-open', 'datachannel-close', 'datachannel-error',
   'manual-pause', 'user-idle', 'page-hidden', 'surface-ack-timeout',
+  'lease-expired', 'unauthorized', 'wrong-attempt', 'dc-closed',
 ]);
 const INPUT_TRACE_COUNTERS = [
   'droppedEvents', 'sampledEvents', 'hashUnavailable', 'droppedHashCount', 'pendingHashCount',
@@ -355,7 +356,7 @@ function safeTraceEvent(event) {
   copyEnum('transport', INPUT_DIAGNOSTIC_TRANSPORTS);
   copyEnum('receivingTransport', INPUT_DIAGNOSTIC_TRANSPORTS);
   copyEnum('decision', INPUT_DIAGNOSTIC_ACK_DECISIONS);
-  ['accepted', 'gateAllowed', 'pendingMouseReset'].forEach((key) => {
+  ['accepted', 'wireAccepted', 'gateAllowed', 'pendingMouseReset'].forEach((key) => {
     const value = safeBoolean(event[key]);
     if (value !== null) clean[key] = value;
   });
@@ -429,7 +430,7 @@ function redactRecovery(value) {
   if (generation !== null) clean.generation = generation;
   const reason = safeReason(value.reason);
   if (reason !== null) clean.reason = reason;
-  ['mouseConfirmed', 'keyboardConfirmed', 'retryAvailable'].forEach((key) => {
+  ['mouseConfirmed', 'keyboardConfirmed', 'retryAvailable', 'contextRecoveryRequired', 'pendingWithoutLease'].forEach((key) => {
     const boolean = safeBoolean(value[key]);
     if (boolean !== null) clean[key] = boolean;
   });

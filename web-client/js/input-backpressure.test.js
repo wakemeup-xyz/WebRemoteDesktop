@@ -86,6 +86,26 @@ test('100 wheel events merge before one sequence, subsequent flush waits 16ms', 
   assert.equal(h.sent.length,2);
 });
 
+test('wheel admission rechecks shared bytes at flush and waits for a real ACK without polling', async () => {
+  const h = fixture();
+  const budget = h.input._getInputBudget();
+  h.input.queueWheel({relX: 0.5, relY: 0.5, deltaX: 1, deltaY: 2});
+  assert.ok(h.input._sendInput('command', 'showDock', { text: 'x'.repeat(63000) }, 'large-a'));
+  assert.ok(h.input._sendInput('command', 'showDock', { text: 'x'.repeat(63000) }, 'large-b'));
+  await Promise.resolve();
+  await h.tick(500);
+  assert.equal(h.input._wheelScheduled, false);
+  assert.equal(h.input._wheelTimer, null);
+  assert.equal(h.input._desktopWriteSequence, 2);
+  assert.equal(budget.snapshot().pendingCount, 2);
+  assert.equal(h.recoveries.length, 0);
+  h.input._acceptDesktopWriteAck({status: 'applied', leaseEpoch: 1, appliedSeq: 1}, ['large-a']);
+  await Promise.resolve();
+  assert.equal(h.input._desktopWriteSequence, 3);
+  assert.equal(h.sent.at(-1).action, 'wheel');
+  assert.equal(h.sent.at(-1).payload.deltaY, 2);
+});
+
 test('byte budget and oversized first write never consume a sequence', () => {
   const h=fixture();
   assert.equal(h.input._sendInput('command','showDock',{text:'x'.repeat(65536)},'large'),null);

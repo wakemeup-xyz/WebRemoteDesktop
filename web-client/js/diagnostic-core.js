@@ -157,6 +157,14 @@
     }
   };
 
+  Diagnostic.cancelInputReset = function cancelInputReset(request) {
+    try { return this._inputTrace?.cancelInputReset?.(request) ?? 0; } catch (_) { return 0; }
+  };
+
+  Diagnostic.cancelLeaseResets = function cancelLeaseResets(request) {
+    try { return this._inputTrace?.cancelLeaseResets?.(request) ?? 0; } catch (_) { return 0; }
+  };
+
   Diagnostic.getInputTraceSnapshot = function getInputTraceSnapshot() {
     const trace = this._ensureInputTrace();
     if (!trace) return emptyInputTraceSnapshot();

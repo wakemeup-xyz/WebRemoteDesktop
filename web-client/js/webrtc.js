@@ -55,6 +55,7 @@ const INPUT_RECOVERY_RELEASE_REASONS = new Map([
   ['keyboard-reset-ack-unsupported-code', 'input-recovery-keyboard-reset-ack-unsupported-code'],
   ['keyboard-reset-ack-execution-failed', 'input-recovery-keyboard-reset-ack-execution-failed'],
   ['recovery-timeout', 'input-recovery-timeout'],
+  ['input-capacity', 'input-recovery-capacity'],
   ['recovery-failed', 'input-recovery-failed'],
 ]);
 
@@ -473,6 +474,9 @@ const WebRTC = {
   _controlHeartbeatLastFailure: null,
   _controlRequestId: 0,
   _controlAcquireIntent: null,
+  _inputRecoveryReleaseSpent: false,
+  _releasedInputLease: null,
+  _retiredControl: null,
   _controlRecoveryGeneration: 0,
   _controlUserReleased: false,
   _controlLifecycleBound: false,
@@ -1526,9 +1530,10 @@ const WebRTC = {
     const results = [];
     try {
       if (typeof Input !== 'undefined') {
-        if (typeof Input.acceptMouseAck === 'function') results.push(Input.acceptMouseAck(data, source, { deferTrace: true }));
+        const options = { deferTrace: true, traceMetadata: metadata };
+        if (typeof Input.acceptMouseAck === 'function') results.push(Input.acceptMouseAck(data, source, options));
         if ((data?.inputType === 'keyboard' || data?.schemaVersion !== 2)
-          && typeof Input.acceptKeyboardAck === 'function') results.push(Input.acceptKeyboardAck(data, source, { deferTrace: true }));
+          && typeof Input.acceptKeyboardAck === 'function') results.push(Input.acceptKeyboardAck(data, source, options));
       }
       if (data?.schemaVersion === 2) {
         const positive = data.status === 'applied' || data.status === 'duplicate';
@@ -2770,6 +2775,7 @@ const WebRTC = {
       this[key] = null;
     }
     this._cancelControlAcquireIntent();
+    if (typeof Input !== 'undefined') Input.cancelControlLeaseRecovery?.();
     this.freezeControl(reason);
     this.retireStartupMediaOwner();
     const socket = this.socket;
@@ -3182,6 +3188,8 @@ const WebRTC = {
 
   // This identity follows explicit user connections, independently of media attempts.
   resetSignalingSession() {
+    this._inputRecoveryReleaseSpent = false;
+    this._releasedInputLease = null;
     const previous = this._signalingSession;
     if (previous?.pollingFallbackTimer != null) {
       try { clearTimeout(previous.pollingFallbackTimer); } catch (_) {}
@@ -4311,6 +4319,7 @@ const WebRTC = {
     });
 
     onCurrentSocket('input-ack', (data) => { this.acceptObservedInputAck(data, { transport: 'socket', socket }); });
+    onCurrentSocket('input-reset-rejected', data => this.handleResetRejection(data, socket));
 
     onCurrentSocket('viewer-admission-rejected', (data) => {
       this._viewerAdmission = null;
@@ -4438,6 +4447,48 @@ const WebRTC = {
     this._controlAcquireRequestId = null;
   },
 
+  handleResetRejection(data, socket) {
+    // A refusal only ends the matching reset. It never advances an applied
+    // sequence and cannot release a later lease, even on a reused Socket.
+    if (!this.hasActiveControl() || !socket?.connected || socket !== this.socket || !socket.id
+      || typeof Input === 'undefined' || !Input.activeControlLease
+      || data?.schemaVersion !== 1 || data.status !== 'rejected'
+      || !['unauthorized', 'wrong-attempt'].includes(data.reason)
+      || !['mouse', 'keyboard'].includes(data.inputType)
+      || !Number.isSafeInteger(data.seq) || data.seq <= 0
+      || !Array.isArray(data.inputIds) || data.inputIds.length !== 1
+      || typeof data.inputIds[0] !== 'string' || !data.inputIds[0]
+      || !this.currentConnectionAttemptId || data.connectionAttemptId !== this.currentConnectionAttemptId
+      || data.leaseEpoch !== this.controlState.lease.leaseEpoch
+      || data.leaseEpoch !== Input.activeControlLease.leaseEpoch
+      || this.controlState.lease.leaseId !== Input.activeControlLease.leaseId) return false;
+    const [inputId] = data.inputIds;
+    const keyboard = data.inputType === 'keyboard';
+    const record = keyboard ? Input.keyboardTransport?.getPendingReset?.()
+      : Input._desktopWritePending?.get(inputId);
+    if (!record || record.inputId !== inputId || record.seq !== data.seq
+      || record.connectionAttemptId !== data.connectionAttemptId || record.leaseEpoch !== data.leaseEpoch
+      || record.socket !== socket || record.socketId !== socket.id
+      || (keyboard ? !Input.keyboardTransport.ownsAckSource(data, { transport: 'socket', socket })
+        : record.type !== 'mouse' || record.action !== 'reset' || record.transport !== 'socket'
+          || record.retired || record.resetAckConsumed || record.timedOut || record.leaseId !== Input.activeControlLease?.leaseId)) return false;
+    const cycle = Input._recoveryCycle;
+    if (cycle?.controlRejected) return false;
+    if (cycle?.state === 'waiting' && ((keyboard ? cycle.keyboardReset : cycle.mouseReset)?.inputId !== inputId
+      || (keyboard ? cycle.keyboardConfirmed : cycle.mouseConfirmed))) return false;
+    // Neither half of this pair can be adopted by a later retry, even if
+    // the automatic release has already been spent for this incident.
+    if (cycle?.state === 'waiting') cycle.controlRejected = true;
+    try {
+      if (typeof Diagnostic !== 'undefined') Diagnostic.cancelInputReset?.({
+        leaseEpoch: data.leaseEpoch, connectionAttemptId: data.connectionAttemptId,
+        inputType: data.inputType, seq: data.seq, inputId, reason: data.reason,
+      });
+    } catch (_) { /* Telemetry cannot interfere with recovery. */ }
+    return Input._markRecoveryFailure?.(`${data.inputType}-reset-ack-stale-lease`)
+      || this.requestControlRecovery(cycle?.generation);
+  },
+
   _currentControlAcquireIntent() {
     const intent = this._controlAcquireIntent;
     return intent && intent.socket === this.socket && intent.socketId === (this.socket?.id || null)
@@ -4461,16 +4512,37 @@ const WebRTC = {
     if (!intent?.waiting || intent.remaining <= 0 || !this.socket?.connected
       || !this.controlState.hostOnline || this._controlUserReleased || this.manualDisconnect
       || this._superseded || this.isControlResetBlocked() || this.controlState.state !== 'FREE') return false;
+    if (intent.expiredEpoch != null && (document.hidden || this._pageLifecycleHidden)) return false;
     intent.waiting = false;
     intent.remaining -= 1;
-    return this.requestControl({ allowTakeover: false });
+    return this.requestControl({ allowTakeover: false, resume: intent });
   },
 
-  requestControlRecovery(generation) {
+  onInputRecoveryConfirmed(cycle) {
+    const lease = this.controlState.lease;
+    if (!lease || !this.hasActiveControl() || typeof Input === 'undefined' || cycle !== Input._recoveryCycle
+      || cycle?.state !== 'recovered' || !cycle.keyboardConfirmed || !cycle.mouseConfirmed
+      || cycle.leaseId !== lease.leaseId || cycle.leaseEpoch !== lease.leaseEpoch
+      || cycle.attemptId !== this.currentConnectionAttemptId) return;
+    this._inputRecoveryReleaseSpent = false;
+  },
+
+  requestControlRecovery(generation, { userRetry = false } = {}) {
     if (!this.hasActiveControl() || !this.socket?.connected || this._controlUserReleased
       || this.manualDisconnect || this._superseded) return false;
+    const cycle = typeof Input !== 'undefined' ? Input._recoveryCycle : null;
+    // A grant ends an acquire request, but the original incident can still
+    // be waiting for two resets. Never loop across grants on a silent link.
+    const manualRetry = cycle && cycle.generation === generation && (
+      (userRetry && Input._recoveryControlReacquireRequired)
+      || ((cycle.source === 'user' || (userRetry && cycle.controlRejected))
+        && cycle.state === 'failed' && cycle.leaseId === this.controlState.lease.leaseId
+        && cycle.leaseEpoch === this.controlState.lease.leaseEpoch
+        && cycle.attemptId === this.currentConnectionAttemptId));
+    if (this._inputRecoveryReleaseSpent && !manualRetry) return false;
     const intent = this._rememberControlAcquireIntent();
     if (intent.releaseSent || intent.remaining <= 0) return false;
+    this._inputRecoveryReleaseSpent = true;
     intent.releaseSent = true;
     intent.waiting = true;
     intent.inputGeneration = generation;
@@ -4480,21 +4552,23 @@ const WebRTC = {
       Input._recoveryControlReacquireRequired = true;
       if (Input._recoveryCycle) Input._recoveryCycle.retryAvailable = false;
     }
-    const recoveryReason = typeof Input !== 'undefined'
-      ? Input._recoveryCycle?.reason : null;
-    const releaseReason = INPUT_RECOVERY_RELEASE_REASONS.get(recoveryReason)
+    const releaseReason = INPUT_RECOVERY_RELEASE_REASONS.get(cycle?.reason)
       || 'input-recovery-timeout';
     this.releaseControl(releaseReason, { preserveAcquireIntent: true });
     return true;
   },
 
-  requestControl({ allowTakeover = true } = {}) {
+  requestControl({ allowTakeover = true, resume = null } = {}) {
     if (!this.socket?.connected || !this.controlState.hostOnline || this._superseded || this.manualDisconnect) return false;
     if (allowTakeover) {
+      this._inputRecoveryReleaseSpent = false;
       this._controlUserReleased = false;
       this._cancelControlAcquireIntent();
-    } else if (this._controlUserReleased) return false;
+    } else if (this._controlUserReleased || this.hasActiveControl()) return false;
     const intent = this._rememberControlAcquireIntent();
+    // A media refresh, repeated welcome, or Host notification is not a new
+    // user request. It must obey the same visibility and one-shot budget.
+    if (intent.expiredEpoch != null && resume !== intent) return this._resumeControlAcquireIntent();
     if (this.isControlResetBlocked() || this.controlState.state === 'GRANTING' || this.controlState.state === 'REVOKING') {
       intent.waiting = true;
       intent.resetEpoch = this.controlState.leaseEpoch ?? intent.resetEpoch;
@@ -4560,6 +4634,31 @@ const WebRTC = {
   },
 
   handleControlState(data = {}) {
+    const lease = this.hasActiveControl() ? this.controlState.lease : null;
+    const expiry = data.reason === 'lease-expired' && !data.controller
+      && (data.state === 'REVOKING' || data.state === 'FREE');
+    // Signal always sends REVOKING with a fresh epoch before the matching
+    // epoch-less FREE. Never let an old FREE revoke an already newer grant.
+    if (expiry && lease && (data.state !== 'REVOKING' || !Number.isSafeInteger(data.leaseEpoch)
+      || data.leaseEpoch <= lease.leaseEpoch)) return;
+    if (expiry && lease) {
+      this._retiredControl = { socket: this.socket, socketId: this.socket?.id, through: data.leaseEpoch };
+    }
+    if (expiry && lease && this.socket?.connected && this.controlState.hostOnline && data.hostOnline !== false
+      && !this._controlUserReleased && !this._superseded && !this.manualDisconnect && !data.pendingViewerId) {
+      // FREE snapshots have no epoch. Capture the original owner before
+      // REVOKING clears it, and never infer ownership from FREE alone.
+      const intent = this._rememberControlAcquireIntent();
+      intent.expiredEpoch = lease.leaseEpoch;
+      intent.waiting = true;
+      if (typeof Input !== 'undefined') Input.onControlLeaseExpired?.();
+      try {
+        if (typeof Diagnostic !== 'undefined') Diagnostic.cancelLeaseResets?.({
+          leaseEpoch: lease.leaseEpoch, connectionAttemptId: this.currentConnectionAttemptId,
+          reason: 'lease-expired',
+        });
+      } catch (_) { /* Diagnostics are best effort. */ }
+    }
     this.controlState = { ...this.controlState, ...data, lease: data.controller ? this.controlState.lease : null };
     this.ensureDesktopSessionState()?.applyControl({
       attemptId: this.currentConnectionAttemptId,
@@ -4570,7 +4669,13 @@ const WebRTC = {
     // permanent readonly freeze (that raced with acquire and left sticky UI).
     const transitioning = data.state === 'GRANTING' || data.state === 'REVOKING';
     const intent = this._currentControlAcquireIntent();
-    if (intent && data.state === 'REVOKING') {
+    if (intent?.expiredEpoch != null && (this.isControlResetBlocked()
+      || (data.state === 'ACTIVE' && !data.controller)
+      || (data.pendingViewerId && data.pendingViewerId !== this.socket.id)
+      || (data.state === 'REVOKING' && intent.resetEpoch != null && data.leaseEpoch != null
+        && data.leaseEpoch !== intent.resetEpoch))) {
+      this._cancelControlAcquireIntent();
+    } else if (intent && data.state === 'REVOKING' && intent.remaining > 0) {
       intent.waiting = true;
       intent.resetEpoch = data.leaseEpoch ?? intent.resetEpoch;
     }
@@ -4581,8 +4686,12 @@ const WebRTC = {
       this.controlState = { ...this.controlState, controller: false, lease: null };
       this.stopControlHeartbeat();
       if (typeof Input !== 'undefined') {
+        // Signal already revoked this lease and owns the Host reset. Clear
+        // its write authority before releasing any captured pointer locally.
+        // A transport disconnect without a revocation still uses suspension.
+        if (expiry && lease) Input.setControlLease(null);
         Input.setActive(false);
-        Input.setControlLease(null);
+        if (!expiry || !lease) Input.setControlLease(null);
       }
     }
     if (this.isPortSearchActive() && !this.canStartPortSearch()) {
@@ -4602,11 +4711,36 @@ const WebRTC = {
       return;
     }
     const recovering = this._currentControlAcquireIntent();
+    const retired = this._retiredControl;
+    if (retired && retired.socket === this.socket && retired.socketId === this.socket?.id
+      && data.leaseEpoch <= retired.through) return;
+    const active = this.hasActiveControl() && this.controlState.lease;
+    if (active && (data.leaseEpoch < active.leaseEpoch
+      || (data.leaseEpoch === active.leaseEpoch && data.leaseId !== active.leaseId))) return;
     if (recovering?.releaseSent && data.leaseEpoch <= recovering.resetEpoch) return;
     if (!data.controller || typeof data.leaseId !== 'string' || !Number.isInteger(data.leaseEpoch)) {
       this.freezeControl('invalid-control-grant');
       return;
     }
+    // A disconnect can swallow a release after Input has discarded both
+    // sequences. Never reinstall that lease. Retry the scoped release only
+    // if Signal actually regranted it on a replacement connection.
+    const released = this._releasedInputLease;
+    if (released && released.leaseId === data.leaseId && released.leaseEpoch === data.leaseEpoch) {
+      if (!released.retried && this.socket?.connected
+        && (released.socket !== this.socket || released.socketId !== this.socket.id)) {
+        released.retried = true;
+        const intent = this._rememberControlAcquireIntent();
+        intent.waiting = true;
+        intent.releaseSent = true;
+        intent.resetEpoch = data.leaseEpoch;
+        this.socket.emit('control-release', {
+          reason: released.reason, leaseId: data.leaseId, leaseEpoch: data.leaseEpoch,
+        });
+      }
+      return;
+    }
+    this._releasedInputLease = null;
     // Keep only correlation metadata through a control freeze; it grants no
     // authority. A fresh lease needs a fresh wire attempt because media ACKs
     // carry attempt/generation, not lease identity.
@@ -4641,16 +4775,24 @@ const WebRTC = {
     this._mediaControlLease = { ...this.controlState.lease };
     if (mediaLeaseChanged) this.beginConnectionAttempt('control-identity-changed');
     this.ensureDesktopSessionState()?.applyControl({ attemptId: this.currentConnectionAttemptId, state: 'active' });
+    // Restoring Input may synchronously enqueue both resets on this socket.
+    this.bindCurrentConnectionAttempt();
     if (typeof Input !== 'undefined') {
       Input.init();
       if (Input.setControlLease(this.controlState.lease) === false) {
-        this.requestControlRecovery(Input._recoveryCycle?.generation);
+        if (!this.requestControlRecovery(Input._recoveryCycle?.generation) && this.hasActiveControl()) {
+          // The automatic budget is spent. Keep the lease alive for an
+          // explicit retry instead of silently waiting for another expiry.
+          this._cancelControlAcquireIntent();
+          this.startControlHeartbeat();
+          this.updateControlUI();
+          Input.updateInputRecoveryUI?.();
+        }
         return;
       }
     }
     if (!this.hasActiveControl()) return;
     this._cancelControlAcquireIntent();
-    this.bindCurrentConnectionAttempt();
     this.startControlHeartbeat();
     this.updateControlUI();
     // Enable input immediately when this attempt already painted; do not wait for
@@ -4713,12 +4855,15 @@ const WebRTC = {
     // revoke/visibility freeze left re-grant blocked until the next frame, which
     // may not arrive for seconds on full-relay survival profiles.
     if (typeof Input !== 'undefined') {
+      if (reason === 'viewer-superseded' || reason === 'control-revoked') Input.cancelControlLeaseRecovery?.();
       const suspended = reason === 'signal-disconnect'
         && Input.suspendControlLease?.() === true;
       // Reset keyboard while lease is still present so the envelope can send.
       if (!suspended) {
         if (reset) Input.resetKeyboard?.('control-revoked');
-        if (reason !== 'input-recovery-timeout') Input.releasePointer?.(reason || 'control-lost');
+        if (reason !== 'input-recovery-timeout' && reason !== 'input-recovery-capacity') {
+          Input.releasePointer?.(reason || 'control-lost');
+        }
         Input.setControlLease(null);
       }
       Input.setActive(false, { resetKeyboard: false, reason: reason || 'control-lost' });
@@ -4738,6 +4883,7 @@ const WebRTC = {
   },
 
   startControlHeartbeat() {
+    const intervalMs = 3000;
     const capability = this._controlHeartbeatCapability;
     const acknowledged = capability?.socket === this.socket && capability.socketId === this.socket?.id
       && typeof this.socket?.timeout === 'function';
@@ -4763,11 +4909,24 @@ const WebRTC = {
         scope.socket.emit('control-heartbeat', payload);
         return;
       }
+      const now = performance.now();
+      const tickDelayMs = scope.lastTickAt == null ? null : Math.max(0, now - scope.lastTickAt - intervalMs);
+      scope.lastTickAt = now;
       if (this._controlHeartbeatPending) return;
       const sequence = ++scope.sequence;
       const pending = this._controlHeartbeatPending = {
-        scope, sequence, startedAt: performance.now(), deadline: performance.now() + 2500, timer: null,
+        scope, sequence, startedAt: now, deadline: now + 2500, timer: null,
       };
+      // Observe only the queue before enqueueing, never the queued packets.
+      // A delayed timer and skipped sends while the prior ACK is pending are
+      // distinct. The first tick after a new grant has no interval sample.
+      const queue = this._heartbeatQueueSample(scope.socket);
+      scope.sendSample = {
+        sendGapMs: scope.lastSendAt == null ? null : Math.max(0, now - scope.lastSendAt),
+        tickDelayMs, hiddenAtSend: Boolean(document.hidden || this._pageLifecycleHidden),
+        sendTransport: queue.transport, sendQueuedPackets: queue.packets, sendBufferedBytes: queue.bytes,
+      };
+      scope.lastSendAt = now;
       this.observeControlHeartbeat('sent');
       try {
         // Socket.IO owns the normal deadline and removes its ACK table entry
@@ -4805,7 +4964,7 @@ const WebRTC = {
         this.handleControlHeartbeatTimeout(pending);
       }
     };
-    this._controlHeartbeatTimer = setInterval(heartbeat, 3000);
+    this._controlHeartbeatTimer = setInterval(heartbeat, intervalMs);
     heartbeat();
   },
 
@@ -4863,6 +5022,21 @@ const WebRTC = {
     observation.reason = reason;
   },
 
+  _heartbeatQueueSample(socket) {
+    try {
+      const engine = socket?.io?.engine;
+      const transport = engine?.transport;
+      const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 999999999 ? value : null;
+      return {
+        transport: ['websocket', 'polling'].includes(transport?.name) ? transport.name : null,
+        packets: count(engine?.writeBuffer?.length),
+        bytes: count(transport?.ws?.bufferedAmount),
+      };
+    } catch (_) {
+      return { transport: null, packets: null, bytes: null };
+    }
+  },
+
   getControlHeartbeatSnapshot() {
     const observation = this._controlHeartbeatObservation;
     const pending = this._controlHeartbeatPending;
@@ -4870,6 +5044,7 @@ const WebRTC = {
       supported: this._controlHeartbeatCapability?.socket === this.socket
         && this._controlHeartbeatCapability?.socketId === this.socket?.id,
       ackBudgetMs: 2500, pending: Boolean(pending),
+      ...this._controlHeartbeatScope?.sendSample,
       consecutiveTimeouts: this._controlHeartbeatScope?.consecutiveTimeouts || 0, reconnectThreshold: 2,
       currentScopeSequence: this._controlHeartbeatScope?.sequence || null,
       lastAcknowledgedSequence: this._controlHeartbeatScope?.lastAcknowledgedSequence ?? null,
@@ -4899,7 +5074,12 @@ const WebRTC = {
     pending.scope.consecutiveTimeouts = visible ? Math.min(2, pending.scope.consecutiveTimeouts + 1) : 0;
     this.observeControlHeartbeat('ack-timeout');
     const { lastFailure, lastFailureAgeMs, ...snapshot } = this.getControlHeartbeatSnapshot();
-    this._controlHeartbeatLastFailure = { at: performance.now(), snapshot };
+    const at = performance.now();
+    const queue = this._heartbeatQueueSample(pending.scope.socket);
+    this._controlHeartbeatLastFailure = { at, snapshot: {
+      ...snapshot, hiddenAtTimeout: !visible, timeoutDelayMs: Math.max(0, at - pending.deadline),
+      timeoutQueuedPackets: queue.packets, timeoutBufferedBytes: queue.bytes,
+    } };
     if (!visible || pending.scope.consecutiveTimeouts < 2) return false;
     const engine = pending.scope.socket.io?.engine;
     this.stopControlHeartbeat();
@@ -4959,11 +5139,18 @@ const WebRTC = {
     if (!preserveAcquireIntent) {
       this._controlUserReleased = true;
       this._cancelControlAcquireIntent();
+      if (typeof Input !== 'undefined') Input.cancelControlLeaseRecovery?.();
     }
     const wasActive = this.hasActiveControl();
+    const lease = wasActive ? this.controlState.lease : null;
+    if (lease && preserveAcquireIntent) {
+      this._releasedInputLease = { ...lease, reason, socket: this.socket, socketId: this.socket?.id, retried: false };
+    }
     if (!preserveAcquireIntent && typeof Input !== 'undefined') Input.resetKeyboard?.('deactivated');
     this.freezeControl(reason, false);
-    if (wasActive && this.socket?.connected) this.socket.emit('control-release', { reason });
+    if (lease && this.socket?.connected) {
+      this.socket.emit('control-release', { reason, leaseId: lease.leaseId, leaseEpoch: lease.leaseEpoch });
+    }
   },
 
   bindControlLifecycle() {
@@ -4984,6 +5171,7 @@ const WebRTC = {
         }
         return;
       }
+      if (this._currentControlAcquireIntent()?.expiredEpoch != null) this._resumeControlAcquireIntent();
       if (this._refreshing || this.manualDisconnect) {
         if (this.hasActiveControl()) this.syncDesktopInputGate();
         this.ensureMediaActiveIfVisible('visibility-visible');
@@ -5035,6 +5223,7 @@ const WebRTC = {
 
     this._pageLifecycleHidden = false;
     if (kind === 'pageshow') {
+      if (this._currentControlAcquireIntent()?.expiredEpoch != null) this._resumeControlAcquireIntent();
       this.ensureMediaActiveIfVisible('pageshow');
       this.rebindActiveKeyboardLease('pageshow');
     }

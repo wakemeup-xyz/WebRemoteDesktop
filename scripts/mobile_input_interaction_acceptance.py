@@ -33,6 +33,7 @@ JS_FILES = (
 )
 TRACE_JS_FILES = (
     "input-trace.js",
+    "runtime-diagnostic.js",
     "diagnostic-core.js",
 )
 TERMINAL_JS_FILES = (
@@ -261,9 +262,9 @@ class OfflineFixture:
               globalThis.__offlineModelApply = applyPayload;
               globalThis.__offlineFailNext = null;
               globalThis.__offlineAckIndex = 0;
-              globalThis.__offlineAckAll = (status = 'applied') => {
-                const pending = wire.slice(globalThis.__offlineAckIndex);
-                globalThis.__offlineAckIndex = wire.length;
+              globalThis.__offlineAckAll = (status = 'applied', end = wire.length) => {
+                const pending = wire.slice(globalThis.__offlineAckIndex, end);
+                globalThis.__offlineAckIndex = end;
                 for (const payload of pending) {
                   const ids = Array.isArray(payload.inputIds) ? payload.inputIds : [];
                   if (!ids.length) continue;
@@ -282,6 +283,11 @@ class OfflineFixture:
                 }
                 return pending.length;
               };
+              // The loaded core owns delivery. With neither Socket.IO receipts
+              // nor HTTP available, each automatic capture must remain queued.
+              globalThis.__offlineIncidents = () => Diagnostic.getPendingDiagnostics()
+                .filter(item => item.schemaVersion === 3 && item.trigger === 'auto-failure'
+                  && item.connectionAttemptId === WebRTC.currentConnectionAttemptId);
               globalThis.__offlineModelDigest = () => ({
                 length: model.value.length,
                 cursor: model.cursor,
@@ -603,16 +609,13 @@ def ingest_browser_diagnostic(page: Any) -> dict[str, Any]:
     """Send one real fixture snapshot through the Signal redaction boundary."""
     payload = page.evaluate(
         """
-        () => ({
-          schemaVersion: 2,
-          connectionAttemptId: WebRTC.currentConnectionAttemptId || null,
-          inputState: Input.getDiagnosticState(),
-          inputTrace: Diagnostic.getInputTraceSnapshot(),
-        })
+        () => Diagnostic.buildConnectionDiagnostic({ trigger: 'manual' })
         """
     )
     node_program = r"""
-const fs = require('fs');
+const { createHash } = require('node:crypto');
+const attemptDigest = value => value
+  ? createHash('sha256').update(value).digest('hex').slice(0, 32) : null;
 const { ingestDiagnosticPayload } = require('./signal-server/lib/diagnostic');
 let input = '';
 process.stdin.setEncoding('utf8');
@@ -621,7 +624,7 @@ process.stdin.on('end', () => {
   const payload = JSON.parse(input);
   const result = ingestDiagnosticPayload({
     role: 'viewer',
-    viewerId: 'offline-browser-ingestion',
+    viewerId: 'offline-fixture-viewer',
     data: payload,
     config: { enableDiagPersist: false },
     logger: { log() {}, info() {}, warn() {}, error() {} },
@@ -659,12 +662,13 @@ process.stdin.on('end', () => {
   ));
   const sendFields = [
     'eventId', 'inputType', 'action', 'transport', 'seq', 'leaseEpoch',
-    'connectionAttemptId', 'inputIdHash', 'inputIdCount',
+    'inputIdHash', 'inputIdCount',
   ];
   const sendCorrelationPreserved = expectedSends.length === actualSends.length
-    && expectedSends.every((expected, index) => sendFields.every((field) => (
-      (actualSends[index][field] ?? null) === (expected[field] ?? null)
-    )));
+    && expectedSends.every((expected, index) => (
+      (actualSends[index].attemptHash ?? null) === attemptDigest(expected.connectionAttemptId)
+      && sendFields.every(field => (actualSends[index][field] ?? null) === (expected[field] ?? null))
+    ));
   const hashesSafe = events.every((event) => (
     !Object.prototype.hasOwnProperty.call(event, 'inputIdHash')
       || event.inputIdHash === null
@@ -681,7 +685,13 @@ process.stdin.on('end', () => {
   const sourceSurfaceState = payload.inputState?.surface?.state;
   process.stdout.write(JSON.stringify({
     accepted: result.accepted === true,
-    attemptPreserved: result.connectionAttemptId === payload.connectionAttemptId,
+    currentDiagnosticEnvelope: payload.schemaVersion === 3 && report.schemaVersion === 3
+      && trace.schemaVersion === 3 && !!payload.diagnosticId
+      && report.diagnosticId === payload.diagnosticId,
+    attemptPreserved: !!payload.connectionAttemptId
+      && result.connectionAttemptId === attemptDigest(payload.connectionAttemptId),
+    rawAttemptRemoved: events.every(event => !Object.hasOwn(event, 'connectionAttemptId'))
+      && !JSON.stringify(report).includes(payload.connectionAttemptId),
     inputStateRetained: inputStateShape,
     inputTraceRetained: inputTraceShape,
     gatePreserved: inputStateShape && inputState.effectiveGate.allowed === sourceGateAllowed,
@@ -1303,12 +1313,19 @@ def scenario_surface_confirmation(browser: Any) -> dict[str, Any]:
         fixture.show_mobile()
         page.mouse.move(point['x'], point['y'])
         page.mouse.down()
-        page.wait_for_timeout(3100)
+        original_down = wire_counts(page)
+        page.wait_for_function(
+            "() => Input.getEffectiveInputGate().recovery.state === 'waiting'", timeout=5000
+        )
         timeout_state = safe_state(page)
         timeout_before_late_ack = wire_counts(page)
-        fixture.settle()
+        # Keep the new reset pair outstanding when the original down arrives.
+        page.evaluate("end => __offlineAckAll('applied', end)", original_down["total"])
         timeout_after_late_ack = safe_state(page)
         timeout_after_late_ack_counts = wire_counts(page)
+        late_ack_blocked = page.evaluate("() => !Input.getEffectiveInputGate().allowed")
+        fixture.settle()
+        restored = safe_state(page)
         checks = {
             "mouseDownEntersPending": pending["surfaceState"] == "pending",
             "draftRetainedBeforeTargetAck": draft_before_ack["surfaceState"] == "pending"
@@ -1362,7 +1379,14 @@ def scenario_surface_confirmation(browser: Any) -> dict[str, Any]:
                 and after_keyboard_reset["mobileUncertain"] is True,
             "failedTargetBlocksText": failure_after_text["keyboardText"] == failure_before_text["keyboardText"],
             "confirmationTimeoutEntersUncertain": timeout_state["surfaceState"] == "uncertain",
-            "lateAckCannotUnlock": timeout_after_late_ack["surfaceState"] == "uncertain",
+            "lateAckCannotUnlock": timeout_after_late_ack["surfaceState"] == "uncertain"
+                and late_ack_blocked,
+            "ownedResetsRestoreSurface": (
+                timeout_before_late_ack["mouseReset"] - original_down["mouseReset"] == 1
+                and timeout_before_late_ack["keyboardReset"] - original_down["keyboardReset"] == 1
+                and restored["surfaceState"] == "settled"
+                and page.evaluate("() => Input.getEffectiveInputGate().allowed") is True
+            ),
         }
         counts = wire_counts(page)
         checks["oneMouseDownAndUp"] = after_surface_retry_counts["mouseDown"] == 1 and after_surface_retry_counts["mouseUp"] == 1
@@ -1684,8 +1708,8 @@ def scenario_modal_composition_trace(browser: Any) -> dict[str, Any]:
                   && Number.isSafeInteger(sends[0].eventId)
                   && domIds.has(sends[0].eventId),
                 timeouts: events.filter((event) => event.stage === 'ack-timeout').length,
-                incidentCount: Diagnostic._pendingInputIncidents.length,
-                hasTimeoutIncident: Diagnostic._pendingInputIncidents.some((item) => (
+                incidentCount: __offlineIncidents().length,
+                hasTimeoutIncident: __offlineIncidents().some((item) => (
                   item.reason === 'input-ack-timeout'
                 )),
                 contextCleared: Input._inputTraceContext === null,
@@ -1698,6 +1722,9 @@ def scenario_modal_composition_trace(browser: Any) -> dict[str, Any]:
             }
             """
         )
+        # An unconfirmed composition blocks editing until the reset barriers
+        # complete. Reopen and submit through the real controls after recovery.
+        fixture.settle()
         page.locator("#textInputBtn").click()
         page.locator("#textInputSubmitBtn").click()
         after_submit = wire_counts(page)
@@ -2265,27 +2292,40 @@ def scenario_retry_button(browser: Any) -> dict[str, Any]:
         page.evaluate("() => window.dispatchEvent(new Event('blur'))")
         fixture.settle()
         page.evaluate("() => window.dispatchEvent(new Event('focus'))")
-        # Only keyboard reset is acknowledged.  The real recovery deadline
-        # must expose a failed cycle and the locator action must send both
-        # owned resets exactly once.
+        # When control recovery is unavailable, a rejected reset with an
+        # authoritative applied prefix still permits an explicit local retry.
+        # A lost reset must instead require a fresh lease (tested below).
         page.evaluate(
             """
             () => {
-              for (const payload of __offlineWire.slice(__offlineAckIndex)
-                .filter((item) => item.type === 'keyboard')) {
-                Input.acceptKeyboardAck({
-                  schemaVersion: 2,
-                  inputType: 'keyboard',
-                  inputIds: payload.inputIds,
-                  leaseEpoch: payload.leaseEpoch,
-                  appliedSeq: payload.seq,
-                  status: 'applied',
+              globalThis.__offlineReacquireRequests = [];
+              WebRTC.requestControlRecovery = generation => {
+                __offlineReacquireRequests.push(generation);
+                return false;
+              };
+              globalThis.__offlineAckRecoveryKeyboard = () => {
+                const pair = __offlineWire.slice(__offlineAckIndex);
+                __offlineAckIndex = __offlineWire.length;
+                if (pair.length !== 2 || pair.some(item => item.action !== 'reset')
+                  || !pair.some(item => item.type === 'keyboard')
+                  || !pair.some(item => item.type === 'mouse')) {
+                  throw new Error('missing recovery pair');
+                }
+                const ack = payload => ({
+                  schemaVersion: 2, inputType: payload.type, inputIds: payload.inputIds,
+                  leaseId: payload.leaseId, leaseEpoch: payload.leaseEpoch,
+                  appliedSeq: payload.seq, status: 'applied',
                 });
-              }
+                Input.acceptKeyboardAck(ack(pair.find(item => item.type === 'keyboard')));
+                return ack(pair.find(item => item.type === 'mouse'));
+              };
+              const mouse = __offlineAckRecoveryKeyboard();
+              Input.acceptMouseAck({
+                ...mouse, appliedSeq: mouse.appliedSeq - 1, status: 'execution-failed',
+              });
             }
             """
         )
-        page.wait_for_timeout(3200)
         before_retry = wire_counts(page)
         failed_state = page.evaluate("() => Input.getEffectiveInputGate().recovery.state")
         page.locator("#inputRecoveryRetryBtn").click()
@@ -2315,6 +2355,44 @@ def scenario_retry_button(browser: Any) -> dict[str, Any]:
             "freshKeyboardDownUpAccepted": after_new["keyboardKey"] - before_new["keyboardKey"] == 2,
             "freshGateAllowed": page.evaluate("() => Input.getEffectiveInputGate().allowed") is True,
         }
+        # Exercise the real deadline separately. Only the keyboard barrier
+        # settles. A delayed mouse ACK must not authorize any ordinary write.
+        page.evaluate("() => Input.setControlLease({ leaseId: 'offline-lost-reset', leaseEpoch: 2 })")
+        fixture.settle()
+        page.mouse.click(point["x"], point["y"])
+        page.evaluate("() => window.dispatchEvent(new Event('blur'))")
+        fixture.settle()
+        page.evaluate(
+            """
+            () => {
+              __offlineReacquireRequests.length = 0;
+              window.dispatchEvent(new Event('focus'));
+              globalThis.__offlineLateReset = __offlineAckRecoveryKeyboard();
+            }
+            """
+        )
+        page.wait_for_function(
+            """() => Input.getEffectiveInputGate().recovery.state === 'failed'
+              && Input.getEffectiveInputGate().blockedReasons.includes('desktop-write-reacquire-required')""",
+            timeout=5000,
+        )
+        checks["lostResetRequiresFreshLease"] = page.evaluate(
+            """
+            () => {
+              const gate = Input.getEffectiveInputGate();
+              return !gate.allowed && gate.blockedReasons.includes('desktop-write-reacquire-required')
+                && __offlineReacquireRequests.includes(gate.recovery.generation);
+            }
+            """
+        )
+        before_late_reset = wire_counts(page)
+        page.evaluate("() => Input.acceptMouseAck(__offlineLateReset)")
+        page.locator("#remoteVideo").focus()
+        page.keyboard.press("a")
+        checks["lateResetCannotRestoreExpiredLease"] = (
+            page.evaluate("() => !Input.getEffectiveInputGate().allowed")
+            and wire_counts(page)["total"] == before_late_reset["total"]
+        )
         return result(
             "retry-button",
             "PASS" if all(checks.values()) else "FAIL",
@@ -2397,7 +2475,7 @@ def scenario_trace_observability(browser: Any) -> dict[str, Any]:
         checks = {
             "traceCoreLoadedOnceThroughFixture": trace["traceLoaded"],
             "traceUsesRealInputBinding": trace["exactLiveInput"],
-            "traceSchemaIsCurrent": trace["schemaVersion"] == 1,
+            "traceSchemaIsCurrent": trace["schemaVersion"] == 3,
             "pointerDomObserved": trace["hasPointerDom"],
             "keyboardDomObserved": trace["hasKeyboardDom"],
             "twoPointerWritesObserved": trace["acceptedPointerSends"] == 2,
@@ -2463,9 +2541,9 @@ def scenario_timeout_incident_eligibility(browser: Any) -> dict[str, Any]:
                   return {
                     writes: writes.length,
                     ackTimeouts: trace.counters.ackTimeoutCount,
-                    incidents: Diagnostic._pendingInputIncidents.length,
+                    incidents: __offlineIncidents().length,
                     allWritesHaveEventId: writes.every((event) => Number.isSafeInteger(event.eventId)),
-                    hasTimeoutIncident: Diagnostic._pendingInputIncidents.some((item) => (
+                    hasTimeoutIncident: __offlineIncidents().some((item) => (
                       item.reason === 'input-ack-timeout'
                     )),
                   };
@@ -2564,7 +2642,8 @@ def scenario_deferred_incident_eligibility(browser: Any) -> dict[str, Any]:
                   return {
                     sends: sends.length,
                     ackTimeouts: trace.counters.ackTimeoutCount,
-                    incidents: Diagnostic._pendingInputIncidents.length,
+                    incidents: __offlineIncidents().length,
+                    timeoutCaptured: __offlineIncidents()[0]?.reason === 'input-ack-timeout',
                     acceptedAcks: records.filter((event) => event.stage === 'ack' && event.accepted).length,
                     allSendsHaveEventId: sends.every((event) => Number.isSafeInteger(event.eventId)),
                     hasTimeoutRecord: records.some((event) => event.stage === 'ack-timeout'),
@@ -2591,6 +2670,7 @@ def scenario_deferred_incident_eligibility(browser: Any) -> dict[str, Any]:
         },
         **{
             f"{kind}DeferredTimeoutLeavesOneIncident": outcome["incidents"] == 1
+            and outcome["timeoutCaptured"]
             and outcome["hasTimeoutRecord"]
             for kind, outcome in zip(("longPress", "dragStart", "deferredDrain"), outcomes)
         },
@@ -2608,8 +2688,7 @@ def scenario_deferred_incident_eligibility(browser: Any) -> dict[str, Any]:
     )
 
 
-def scenario_blocked_gate_incident(browser: Any) -> dict[str, Any]:
-    """Preserve unexpected-gate diagnostics for a visible blocked user input."""
+def exercise_rejected_command(browser: Any, status: str) -> dict[str, bool]:
     fixture = OfflineFixture(
         browser,
         touch=False,
@@ -2627,27 +2706,56 @@ def scenario_blocked_gate_incident(browser: Any) -> dict[str, Any]:
         page.locator('#moreActionsBtn').click()
         wait_frames(page, 2)
         page.locator('[data-action="showDock"]').click()
+        before_rejection = wire_counts(page)
         page.evaluate(
             """
-            () => {
-              const payload = __offlineWire.find((item) => (
+            (status) => {
+              const payload = __offlineWire.slice(__offlineAckIndex).find((item) => (
                 item.type === 'command' && item.action === 'showDock'
               ));
               if (!payload) throw new Error('toolbar emitted no command');
+              __offlineAckIndex = __offlineWire.length;
               Input.acceptMouseAck({
                 schemaVersion: 2,
                 inputType: 'command',
                 inputIds: payload.inputIds,
+                leaseId: payload.leaseId,
                 leaseEpoch: payload.leaseEpoch,
                 appliedSeq: 0,
-                status: 'resync-required',
+                status,
               });
             }
-            """
+            """,
+            status,
         )
         before_blocked_input = page.evaluate("() => __offlineWire.length")
         page.locator("#remoteVideo").focus()
         page.keyboard.down("a")
+        # A capacity rejection starts a reset pair. No blocked key can
+        # become a draft, leak to the wire, or replay when recovery finishes.
+        if status == 'resync-required':
+            page.keyboard.up("a")
+            blocked = page.evaluate(
+                """
+                () => {
+                  const gate = Input.getEffectiveInputGate();
+                  return !gate.allowed && gate.recovery.state === 'waiting'
+                    && !Input.mobileTextInputAdapter.getSnapshot().hasPending;
+                }
+                """
+            )
+            after = wire_counts(page)
+            fixture.settle()
+            return {
+                "resyncBlocksWritesAndDrafts": blocked
+                    and after["total"] == before_rejection["total"] + 2
+                    and after["keyboardReset"] == before_rejection["keyboardReset"] + 1
+                    and after["mouseReset"] == before_rejection["mouseReset"] + 1,
+                "resyncRestoresWithoutReplay": page.evaluate("() => Input.getEffectiveInputGate().allowed")
+                    and wire_counts(page) == after,
+            }
+        # A terminal rejection requires a new lease. A blocked user key must
+        # produce one diagnostic without changing the draft or remote state.
         state = page.evaluate(
             """
             (beforeBlockedInput) => {
@@ -2663,7 +2771,7 @@ def scenario_blocked_gate_incident(browser: Any) -> dict[str, Any]:
                   event.stage === 'gate' && event.accepted === false
                     && event.reason === 'desktop-write-reacquire-required'
                 )),
-                unexpectedIncident: Diagnostic._pendingInputIncidents.some((item) => (
+                unexpectedIncident: __offlineIncidents().length === 1 && __offlineIncidents().some((item) => (
                   item.reason === 'input-gate-unexpected'
                 )),
               };
@@ -2671,23 +2779,32 @@ def scenario_blocked_gate_incident(browser: Any) -> dict[str, Any]:
             """,
             before_blocked_input,
         )
-        # The value is only read inside the browser expression; it is never
-        # serialized in the safe result artifact.
-        checks = {
+        return {
             "blockedGateIsFailClosed": state["blocked"],
             "blockedInputEmitsNoWrite": state["noNewWrite"],
             "blockedInputDoesNotCreateDraft": state["noDraftMutation"],
             "blockedGateTraceIsRecorded": state["gateRejected"],
             "blockedGateLeavesUnexpectedIncident": state["unexpectedIncident"],
         }
-        return result(
-            "blocked-gate-incident",
-            "PASS" if all(checks.values()) else "FAIL",
-            checks=checks,
-            counts={"blockedWrites": 0 if state["noNewWrite"] else 1, "incidents": 1 if state["unexpectedIncident"] else 0},
-        )
     finally:
         fixture.close()
+
+
+def scenario_blocked_gate_incident(browser: Any) -> dict[str, Any]:
+    """Preserve unexpected-gate diagnostics for a visible blocked user input."""
+    checks = {
+        **exercise_rejected_command(browser, "resync-required"),
+        **exercise_rejected_command(browser, "invalid-input"),
+    }
+    return result(
+        "blocked-gate-incident",
+        "PASS" if all(checks.values()) else "FAIL",
+        checks=checks,
+        counts={
+            "blockedWrites": int(not checks["blockedInputEmitsNoWrite"]),
+            "incidents": int(checks["blockedGateLeavesUnexpectedIncident"]),
+        },
+    )
 
 
 def scenario_release_ack_loss(browser: Any) -> dict[str, Any]:
@@ -2748,7 +2865,8 @@ def scenario_release_ack_loss(browser: Any) -> dict[str, Any]:
                       event.stage === 'ack' && event.accepted
                     )).length,
                     timeouts: trace.counters.ackTimeoutCount,
-                    incidents: Diagnostic._pendingInputIncidents.length,
+                    incidents: __offlineIncidents().length,
+                    timeoutCaptured: __offlineIncidents()[0]?.reason === 'input-ack-timeout',
                     releaseTimeoutRecorded: trace.events.some((event) => event.stage === 'ack-timeout'),
                   };
                 }
@@ -2771,7 +2889,8 @@ def scenario_release_ack_loss(browser: Any) -> dict[str, Any]:
             for kind, outcome in zip(("mouseUp", "keyUp", "touchUp"), outcomes)
         },
         **{
-            f"{kind}ReleaseTimeoutLeavesIncident": outcome["incidents"] > 0
+            f"{kind}ReleaseTimeoutLeavesIncident": outcome["incidents"] == 1
+            and outcome["timeoutCaptured"]
             for kind, outcome in zip(("mouseUp", "keyUp", "touchUp"), outcomes)
         },
     }
@@ -2899,6 +3018,8 @@ def scenario_browser_signal_ingestion(browser: Any) -> dict[str, Any]:
             "recoveryWaitingAfterBlurFocus": produced["recoveryWaiting"],
             "effectiveGateBlockedDuringRecovery": produced["effectiveGateBlocked"],
             "signalIngestionAccepted": ingested.get("accepted") is True,
+            "currentDiagnosticEnvelope": ingested.get("currentDiagnosticEnvelope") is True,
+            "rawAttemptRemoved": ingested.get("rawAttemptRemoved") is True,
             "attemptIdentityPreserved": ingested.get("attemptPreserved") is True,
             "safeInputStateRetained": ingested.get("inputStateRetained") is True,
             "safeInputTraceRetained": ingested.get("inputTraceRetained") is True,

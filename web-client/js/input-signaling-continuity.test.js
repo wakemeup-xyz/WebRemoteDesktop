@@ -94,7 +94,7 @@ function fixture({ heartbeat = false } = {}) {
   }
   if (heartbeat) WebRTC.startControlHeartbeat = originalHeartbeat;
   Input._listenersBound = true;
-  const lease = { leaseId: 'offline-lease', leaseEpoch: 7 };
+  const lease = { leaseId: 'offline-valid-control-lease', leaseEpoch: 7 };
   const grant = (next = lease) => WebRTC.handleControlGrant({ controller: true, ...next });
   grant();
   // This fixture starts with an already-negotiated healthy peer. Its stubbed
@@ -368,7 +368,7 @@ test('old async offer cannot use replacement peer or send under its lease', asyn
 });
 
 
-function ordinaryAfterGraceBridge(t, expectedWarnings = []) {
+function ordinaryAfterGraceBridge(t, expectedWarnings = [], { stayConnected = false } = {}) {
   process.env.JWT_SECRET ||= '12345678';
   process.env.ACCESS_PASSWORD ||= 'test-viewer-password';
   process.env.HOST_PASSWORD ||= 'test-host-password';
@@ -380,10 +380,10 @@ function ordinaryAfterGraceBridge(t, expectedWarnings = []) {
   h.context.console = { ...console, warn: (...args) => warnings.push(args) };
   t.after(() => assert.deepEqual(warnings, expectedWarnings));
   const io = makeIo(), serverTimers = new Map();
-  let timerId = 0, leaseId = 0;
-  setupSignaling(io, { makeLeaseId: () => `ordinary-lease-${++leaseId}`,
+  let timerId = 0, leaseId = 0, now = 0, tick;
+  setupSignaling(io, { makeLeaseId: () => `ordinary-lease-${++leaseId}`, now: () => now,
     viewerDisconnectGraceMs: 30_000,
-    scheduler: { setInterval: () => ({ unref() {} }),
+    scheduler: { setInterval(fn) { tick = fn; return { unref() {} }; },
       setTimeout(fn, ms) { const id = ++timerId; serverTimers.set(id, { fn, ms }); return id; },
       clearTimeout(id) { serverTimers.delete(id); } } });
   const host = new FakeSocket('ordinary-host', 'host');
@@ -442,6 +442,12 @@ function ordinaryAfterGraceBridge(t, expectedWarnings = []) {
     admissionRequests.push(url);
     throw new Error('automatic recovery must not request admission');
   };
+  if (stayConnected) {
+    h.emitted.length = 0;
+    const expire = () => { now += 12_001; tick(); flush(); };
+    const acquires = () => h.emitted.filter(e => e.event === 'control-acquire');
+    return { ...h, initial, apply, expire, flush, transitions, acquires, admissionRequests };
+  }
   initial.connected = false;
   initial.handlers.get('disconnect')('transport close');
   first.disconnect();
@@ -471,6 +477,223 @@ function ordinaryAfterGraceBridge(t, expectedWarnings = []) {
     return { server, client };
   };
   return { ...h, initial, host, io, apply, resume, flush, deliveries, transitions, admissionRequests };
+}
+
+test('online expiry waits for Host FREE, reacquires once without takeover and fences late grant', t => {
+  const h = ordinaryAfterGraceBridge(t, [], { stayConnected: true });
+  const w = h.WebRTC;
+  const old = { ...w.controlState.lease };
+  w.bindCurrentConnectionAttempt = h.originalBindAttempt;
+  const cancelled = [];
+  h.context.Diagnostic = { cancelLeaseResets: data => cancelled.push(data) };
+  h.expire();
+  assert.equal(w.controlState.state, 'REVOKING');
+  assert.equal(h.acquires().length, 0);
+  assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+  h.apply();
+  assert.equal(h.acquires().length, 1);
+  assert.equal(h.acquires()[0].payload.takeover, false);
+  assert.equal(cancelled[0].leaseEpoch, old.leaseEpoch);
+  assert.equal(h.transitions().length, 3);
+  w.handleControlGrant({ ...old, controller: true });
+  assert.equal(w.hasActiveControl(), false);
+  assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+  h.apply();
+  assert.equal(w.hasActiveControl(), true);
+  assert.ok(w.controlState.lease.leaseEpoch > old.leaseEpoch);
+  assert.equal(h.admissionRequests.length, 0);
+  assert.equal(h.Input.getEffectiveInputGate().allowed, false, 'must await the new attempt media');
+  assert.equal(h.acquires().length, 1);
+  const newLease = w.controlState.lease;
+  const bound = h.emitted.findIndex(e => e.event === 'connection-attempt-bind'
+    && e.payload.leaseEpoch === newLease.leaseEpoch);
+  assert.ok(bound >= 0);
+  w.hasPaintedFrame = true;
+  w.markMediaAttemptReady(w.currentConnectionAttemptId);
+  const resets = h.sent.filter(write => write.action === 'reset' && write.leaseEpoch === newLease.leaseEpoch);
+  assert.equal(resets.length, 2);
+  assert.ok(h.emitted.findIndex(e => e.event === 'input' && e.payload.leaseEpoch === newLease.leaseEpoch) > bound);
+  for (const [index, reset] of resets.entries()) {
+    h.acknowledge(reset);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, index === 1);
+  }
+  assert.equal(h.Input.keyboardController.sendText('fresh'), true);
+  w.handleControlState({ state: 'REVOKING', controller: false, reason: 'lease-expired', leaseEpoch: old.leaseEpoch + 1 });
+  w.handleControlState({ state: 'FREE', controller: false, reason: 'lease-expired', leaseEpoch: null });
+  assert.equal(w.controlState.lease, newLease, 'retired FREE cannot clear a successor');
+  w.handleControlGrant({ controller: true, leaseEpoch: newLease.leaseEpoch, leaseId: 'conflict' });
+  assert.equal(w.controlState.lease, newLease);
+  h.initial.handlers.get('connected')({ hostOnline: true });
+  h.initial.handlers.get('host-status')({ online: true });
+  assert.equal(h.acquires().length, 1);
+});
+
+for (const outcome of ['second-timeout', 'confirmed']) {
+  test(`an input incident gets one automatic release until both resets are confirmed: ${outcome}`, t => {
+    const h = ordinaryAfterGraceBridge(t, [], { stayConnected: true });
+    const w = h.WebRTC;
+    const releases = () => h.emitted.filter(e => e.event === 'control-release').length;
+    const ready = () => {
+      w.hasPaintedFrame = true;
+      w.markMediaAttemptReady(w.currentConnectionAttemptId);
+    };
+    ready();
+    h.Input._markMobileSurfaceUncertain('test');
+    h.Input.requestInputRecovery({ source: 'auto' });
+    h.advance(3100);
+    h.flush();
+    assert.equal(releases(), 1);
+    h.apply();
+    h.apply();
+    assert.equal(h.acquires().length, 1);
+    assert.equal(h.acquires()[0].payload.takeover, false);
+    ready();
+    const resets = h.sent.filter(write => write.action === 'reset'
+      && write.leaseEpoch === w.controlState.lease.leaseEpoch);
+    assert.equal(resets.length, 2);
+    h.acknowledge(resets[0]);
+    if (outcome === 'confirmed') {
+      h.acknowledge(resets[1]);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+      h.Input._markMobileSurfaceUncertain('test');
+      h.Input.requestInputRecovery({ source: 'auto' });
+      h.advance(3100);
+      assert.equal(releases(), 2, 'a separate incident gets a fresh budget');
+      return;
+    }
+    h.advance(3100);
+    h.flush();
+    assert.equal(releases(), 1, 'no release / acquire loop when the peer stays silent');
+    assert.equal(w.hasActiveControl(), true);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+    assert.equal(h.Input._recoveryCycle.state, 'failed');
+    // A timed-out keyboard transport refuses a same-lease reset. The user's
+    // retry must still be able to initiate a fresh lease in this case.
+    h.Input.requestInputRecovery({ source: 'user' });
+    h.advance(3100);
+    assert.equal(releases(), 2, 'manual retry can request a fresh lease');
+  });
+}
+
+test('online expiry fences retired grants even after cancellation, scoped to the socket lifetime', t => {
+  const h = ordinaryAfterGraceBridge(t, [], { stayConnected: true });
+  const w = h.WebRTC;
+  const grant = { ...w.controlState.lease, controller: true };
+  h.expire();
+  w.handleControlState({ state: 'REVOKING', controller: false, reason: 'reset-blocked', leaseEpoch: 2 });
+  w.handleControlGrant(grant);
+  assert.equal(w.hasActiveControl(), false);
+  assert.equal(w._currentControlAcquireIntent(), null);
+  w.socket.id = 'new-server';
+  w.handleControlGrant({ ...grant, leaseId: 'new-instance' });
+  assert.equal(w.hasActiveControl(), true);
+});
+
+test('online expiry cannot be initiated by a read-only Viewer or an unpaired FREE', () => {
+  const { WebRTC: w, emitted } = fixture();
+  const end = { state: 'FREE', reason: 'lease-expired', leaseEpoch: null, controller: false };
+  w.handleControlState(end);
+  assert.equal(w.hasActiveControl(), true);
+  w.freezeControl('control-revoked', false);
+  w.handleControlState({ ...end, state: 'REVOKING', leaseEpoch: 8 });
+  w.handleControlState(end);
+  assert.equal(emitted.filter(e => e.event === 'control-acquire').length, 0);
+});
+
+for (const visibleBy of ['visibilitychange', 'pageshow']) {
+  test(`hidden expiry waits for ${visibleBy}, even when media retries in the background`, t => {
+    const h = ordinaryAfterGraceBridge(t, [], { stayConnected: true });
+    const w = h.WebRTC;
+    const events = {};
+    h.context.document.addEventListener = (name, listener) => { events[name] = listener; };
+    w.bindControlLifecycle();
+    h.context.document.hidden = true;
+    if (visibleBy === 'pageshow') w.handlePageLifecycle('pagehide');
+    h.expire(); h.apply();
+    w.requestControl({ allowTakeover: false });
+    assert.equal(h.acquires().length, 0);
+    h.context.document.hidden = false;
+    if (visibleBy === 'pageshow') w.handlePageLifecycle('pageshow');
+    else events.visibilitychange();
+    assert.equal(h.acquires().length, 1);
+    w.handleControlState({ state: 'FREE', controller: false, reason: 'lease-expired' });
+    w.handlePageLifecycle('pageshow');
+    w.requestControl({ allowTakeover: false });
+    assert.equal(h.acquires().length, 1);
+    assert.equal(h.acquires()[0].payload.takeover, false);
+  });
+}
+
+for (const cancel of ['release', 'host-offline', 'superseded', 'socket', 'auth', 'occupied', 'reset-failed']) {
+  test(`online expiry never reclaims after ${cancel}`, t => {
+    const h = ordinaryAfterGraceBridge(t, [], { stayConnected: true });
+    const w = h.WebRTC;
+    h.expire();
+    assert.equal(w._currentControlAcquireIntent()?.waiting, true);
+    if (cancel === 'release') w.releaseControl('manual');
+    if (cancel === 'host-offline') w.freezeControl('host-offline');
+    if (cancel === 'superseded') w.freezeControl('viewer-superseded');
+    if (cancel === 'socket') w.socket.id = 'replacement';
+    if (cancel === 'auth') w.retireStartupEpisode('auth-changed', { cleanup: true });
+    if (cancel === 'occupied') w.handleControlState({ state: 'ACTIVE', controller: false, controllerViewerId: 'other' });
+    if (cancel === 'reset-failed') w.handleControlState({ state: 'REVOKING', controller: false, reason: 'reset-blocked' });
+    h.apply();
+    assert.equal(h.acquires().length, 0);
+    assert.equal(w.hasActiveControl(), false);
+  });
+}
+
+for (const kind of ['keyboard', 'mouse']) {
+  test(`a refused ${kind} reset after automatic reacquisition cannot be claimed by a manual retry`, () => {
+    const h = fixture(), w = h.WebRTC, socket = w.socket;
+    socket.id = 'reset-source';
+    w._inputRecoveryReleaseSpent = true;
+    h.Input._markMobileSurfaceUncertain('test');
+    h.Input.requestInputRecovery({ source: 'auto' });
+    const write = h.sent.find(e => e.type === kind && e.action === 'reset');
+    const rejection = { schemaVersion: 1, inputType: kind, status: 'rejected', reason: 'unauthorized',
+      leaseEpoch: write.leaseEpoch, seq: write.seq, inputIds: write.inputIds,
+      connectionAttemptId: write.connectionAttemptId };
+    assert.equal(w.handleResetRejection(rejection, socket), true);
+    assert.equal(w.handleResetRejection(rejection, socket), false);
+    assert.equal(w.hasActiveControl(), true);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+    const count = h.sent.length;
+    assert.equal(h.Input.requestInputRecovery({ source: 'user' }), true);
+    assert.equal(h.sent.length, count, 'must not send another reset on the rejected lease');
+    assert.equal(h.emitted.filter(e => e.event === 'control-release').length, 1);
+    assert.equal(w.handleResetRejection(rejection, socket), false);
+    assert.equal(w.hasActiveControl(), false);
+  });
+
+  test(`only current unconfirmed Socket ${kind} reset rejection can release its lease`, () => {
+    const h = fixture(), w = h.WebRTC, handlers = {};
+    const s = w.socket;
+    s.id = 'reset-source';
+    s.on = (name, fn) => { handlers[name] = fn; };
+    w.setupSocketListeners();
+    const cancelled = [];
+    h.context.Diagnostic = { cancelInputReset: event => cancelled.push(event) };
+    h.Input._markMobileSurfaceUncertain('test');
+    h.Input.requestInputRecovery({ source: 'auto' });
+    const write = h.sent.find(e => e.type === kind && e.action === 'reset');
+    const rejection = { schemaVersion: 1, inputType: kind, status: 'rejected', reason: 'wrong-attempt',
+      leaseEpoch: write.leaseEpoch, seq: write.seq, inputIds: write.inputIds,
+      connectionAttemptId: write.connectionAttemptId };
+    const reject = patch => handlers['input-reset-rejected']({ ...rejection, ...patch });
+    for (const patch of [{ schemaVersion: 2 }, { status: 'applied' }, { reason: 'invalid' },
+      { inputIds: [write.inputIds[0], 'another'] }, { inputIds: ['unknown'] }, { leaseEpoch: 71 },
+      { seq: 99 }, { connectionAttemptId: 'other' }, { inputType: 'command' }]) reject(patch);
+    s.id = 'replacement'; reject({}); s.id = 'reset-source';
+    assert.equal(w.hasActiveControl(), true);
+    assert.equal(cancelled.length, 0);
+    reject({}); reject({});
+    assert.equal(cancelled.length, 1);
+    assert.equal(cancelled[0].inputId, write.inputIds[0]);
+    assert.equal(h.emitted.filter(e => e.event === 'control-release').length, 1);
+    assert.equal(w.hasActiveControl(), false);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+  });
 }
 
 for (const kind of ['same-object', 'watchdog-replacement']) {
@@ -634,6 +857,59 @@ test('missing reset ACK and duplicate FREE cannot replenish acquire budget', () 
   h.WebRTC.handleControlState({ state: 'FREE', controller: false, hostOnline: true });
   assert.equal(h.transitions().length, 3);
   assert.equal(h.emitted.filter(e => e.event === 'control-acquire').length, 2);
+});
+
+test('a lost release cannot restart input sequences on a rebound lease', () => {
+  const h = fixture({ heartbeat: true }), w = h.WebRTC;
+  w.controlState.hostOnline = true;
+  for (let n = 0; n < 4; n++) {
+    h.Input.keyboardController.sendText('test');
+    h.acknowledge(h.sent.at(-1));
+    h.Input.sendInput('mouse', 'reset', { reason: 'manual' });
+    h.acknowledge(h.sent.at(-1));
+  }
+  h.Input._markMobileSurfaceUncertain('test');
+  h.Input.requestInputRecovery({ source: 'auto' });
+  h.advance(3100);
+  const writes = h.sent.length;
+  const releases = () => h.emitted.filter(e => e.event === 'control-release');
+  assert.equal(releases().length, 1);
+  h.grant();
+  assert.equal(releases().length, 1);
+  h.disconnect();
+  w.socket.id = 'rebound-after-lost-release';
+  w.socket.connected = true;
+  h.grant(); h.grant();
+  assert.equal(h.sent.length, writes);
+  assert.equal(w.hasActiveControl(), false);
+  assert.equal(w._controlHeartbeatScope, null);
+  assert.equal(releases().length, 2);
+  for (const { payload } of releases()) {
+    assert.equal(payload.leaseId, h.lease.leaseId);
+    assert.equal(payload.leaseEpoch, h.lease.leaseEpoch);
+  }
+  w.handleControlState({ state: 'FREE', controller: false, hostOnline: true });
+  assert.equal(h.emitted.filter(e => e.event === 'control-acquire').length, 1);
+  h.grant({ leaseEpoch: 9, leaseId: 'fresh-after-release' });
+  h.grant();
+  assert.equal(w.controlState.lease.leaseEpoch, 9);
+  assert.equal(releases().length, 2);
+});
+
+test('a second failure on rebind keeps control alive and offers manual recovery without opening input', () => {
+  const h = fixture({ heartbeat: true }), w = h.WebRTC;
+  w._inputRecoveryReleaseSpent = true;
+  h.Input._markMobileSurfaceUncertain('test');
+  h.Input.requestInputRecovery({ source: 'auto' });
+  h.disconnect(); h.advance(4000);
+  w.socket.connected = true;
+  h.grant();
+  assert.equal(w.hasActiveControl(), true);
+  assert.ok(w._controlHeartbeatScope);
+  assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+  assert.equal(h.emitted.filter(e => e.event === 'control-release').length, 0);
+  assert.equal(h.Input.requestInputRecovery({ source: 'user' }), true);
+  assert.equal(h.emitted.filter(e => e.event === 'control-release').length, 1);
 });
 
 test('expired reset survives four-second signaling outage and same-lease regrant releases once', () => {
@@ -1038,8 +1314,6 @@ const { validateRemoteInput } = require('../../signal-server/lib/remote-input-co
 
 function readyRelayResetFixture() {
   const h = relayMediaScopeFixture();
-  h.lease.leaseId = 'offline-valid-lease-id';
-  h.grant(h.lease);
   h.WebRTC.networkMode = 'tunnel';
   h.WebRTC.tunnelRelayActive = true;
   h.desired(8);
@@ -1146,8 +1420,6 @@ test('Input reset metadata preserves default and explicit no-reset policy', () =
 
 function readyControlResetFixture() {
   const h = fixture();
-  h.lease.leaseId = 'offline-valid-control-lease';
-  h.grant(h.lease);
   h.Input.setActive(true);
   h.pointerReasons = [];
   const releasePointer = h.Input.releasePointer.bind(h.Input);

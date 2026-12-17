@@ -2499,7 +2499,7 @@ test('mobile text and mouse input never place content or coordinates in diagnost
   Input.keyboardController.sendText('private-mobile-text');
 
   const diagnostic = JSON.stringify(Input.getDiagnosticState());
-  assert.doesNotMatch(diagnostic, /private-mobile-text|relX|relY|button|text/);
+  assert.doesNotMatch(diagnostic, /private-mobile-text|relX|relY|button|"text"\s*:/);
 });
 
 test('diagnostic input state uses bounded enums and never copies arbitrary source fields', () => {
@@ -2634,7 +2634,9 @@ test('real Input sends record DataChannel result, Socket fallback, and receiver 
   assert.equal(ack.status, 'applied');
   const ackEvent = trace.snapshot().events.find(({ stage }) => stage === 'ack');
   assert.equal(ackEvent.status, 'applied');
-  assert.equal(ackEvent.accepted, false);
+  assert.equal(ackEvent.wireAccepted, false);
+  assert.equal(ackEvent.accepted, true);
+  assert.equal(ackEvent.decision, 'accepted');
 });
 
 test('accepted mobile text records its gate before the real keyboard transport send', () => {

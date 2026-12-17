@@ -71,6 +71,8 @@
     const fields = ['supported', 'ackBudgetMs', 'pending', 'pendingAgeMs', 'lastAckAgeMs', 'lastAckRttMs',
       'maxAckRttMs', 'sent', 'acknowledged', 'timeouts', 'rejected', 'reason', 'lastFailureAgeMs', 'lastFailure',
       'staleRejections', 'heartbeatScopeVersion', 'heartbeatScopeIdPresent',
+      'tickDelayMs', 'sendGapMs', 'timeoutDelayMs', 'hiddenAtSend', 'hiddenAtTimeout', 'sendTransport',
+      'sendQueuedPackets', 'sendBufferedBytes', 'timeoutQueuedPackets', 'timeoutBufferedBytes',
       'consecutiveTimeouts', 'reconnectThreshold', 'currentScopeSequence', 'lastAcknowledgedSequence'];
     const values = {};
     for (const key of fields) { try { values[key] = value[key]; } catch (_) { values[key] = null; } }
@@ -91,6 +93,12 @@
       heartbeatScopeIdPresent: typeof values.heartbeatScopeIdPresent === 'boolean' ? values.heartbeatScopeIdPresent : null,
       pending: typeof values.pending === 'boolean' ? values.pending : null,
       pendingAgeMs: duration('pendingAgeMs'), lastAckAgeMs: duration('lastAckAgeMs'),
+      sendGapMs: duration('sendGapMs'), tickDelayMs: duration('tickDelayMs'), timeoutDelayMs: duration('timeoutDelayMs'),
+      hiddenAtSend: typeof values.hiddenAtSend === 'boolean' ? values.hiddenAtSend : null,
+      hiddenAtTimeout: typeof values.hiddenAtTimeout === 'boolean' ? values.hiddenAtTimeout : null,
+      sendTransport: ['websocket', 'polling'].includes(values.sendTransport) ? values.sendTransport : null,
+      sendQueuedPackets: count('sendQueuedPackets'), sendBufferedBytes: count('sendBufferedBytes'),
+      timeoutQueuedPackets: count('timeoutQueuedPackets'), timeoutBufferedBytes: count('timeoutBufferedBytes'),
       // ACK RTT includes scheduling, transport and Signal processing, not only network transit.
       lastAckRttMs: duration('lastAckRttMs', 2500), maxAckRttMs: duration('maxAckRttMs', 2500),
       sent: count('sent'), acknowledged: count('acknowledged'), timeouts: count('timeouts'), rejected: count('rejected'),
@@ -152,6 +160,51 @@
     while (storageIdentities.size > 128) storageIdentities.delete(storageIdentities.keys().next().value);
     return storageIdentities.get(value);
   }
+  // Shared by browser replay and the daily Signal summary. No wire payloads,
+  // connection IDs, user input or arbitrary reason strings cross this boundary.
+  const REPORT_REASONS = new Set([
+    'manual', 'manual-disconnect', 'signal-connect-error', 'negotiation-timeout',
+    'input-ack-timeout', 'input-gate-unexpected', 'recovery-failed', 'lease-expired',
+    'pc-failed', 'pc-disconnected', 'pc-closed', 'ice-disconnected', 'ice-failed', 'ice-closed',
+    'dc-error', 'dc-closed', 'dc-stuck', 'dc-dead-on-resume', 'offer-error',
+    'paint-pending-timeout', 'media-stalled', 'direct-failed-suggest-relay', 'relay-failed-suggest-tunnel',
+    'relay-reconnect-exhausted', 'stun-port-search-exhausted', 'strict-stun-exhausted',
+  ]);
+  const diagnosticReportReason = reason => REPORT_REASONS.has(reason) ? reason : null;
+  function compactResetTrace(event) {
+    if (event?.action !== 'reset' || !['ack', 'ack-timeout', 'transport-send', 'recovery'].includes(event.stage)
+      || !['keyboard', 'pointer', 'mouse'].includes(event.inputType)) return null;
+    const clean = { stage: event.stage, action: 'reset', inputType: event.inputType };
+    for (const key of ['accepted', 'cycleOwned', 'wireAccepted']) {
+      if (typeof event[key] === 'boolean') clean[key] = event[key];
+    }
+    for (const key of ['seq', 'appliedSeq', 'leaseEpoch']) {
+      if (Number.isSafeInteger(event[key]) && event[key] >= 0 && event[key] <= 0x7fffffff) clean[key] = event[key];
+    }
+    for (const key of ['transport', 'receivingTransport']) {
+      if (['datachannel', 'socket', 'none'].includes(event[key])) clean[key] = event[key];
+    }
+    if (['accepted', 'old-socket', 'old-attempt', 'lease-mismatch', 'source-mismatch', 'mirror-not-authorized',
+      'sequence-invalid', 'duplicate', 'unknown-pending', 'legacy-unscoped-rejection', 'invalid-shape']
+      .includes(event.decision)) clean.decision = event.decision;
+    if (['applied', 'duplicate', 'stale', 'timeout', 'rejected', 'revoked', 'sequence-gap', 'resync-required',
+      'stale-lease', 'invalid-input', 'unsupported-code', 'execution-failed'].includes(event.status)) clean.status = event.status;
+    if (['lease-expired', 'unauthorized', 'wrong-attempt', 'late-ack'].includes(event.reason)) clean.reason = event.reason;
+    return clean;
+  }
+  function compactRecoveryFlags(recovery) {
+    if (!recovery || typeof recovery !== 'object') return null;
+    const clean = {};
+    for (const key of ['contextRecoveryRequired', 'pendingWithoutLease', 'keyboardConfirmed', 'mouseConfirmed', 'retryAvailable']) {
+      if (typeof recovery[key] === 'boolean') clean[key] = recovery[key];
+    }
+    if (['idle', 'waiting', 'recovered', 'failed'].includes(recovery.state)) clean.state = recovery.state;
+    if (['input-capacity', 'recovery-timeout', 'mouse-reset-send-failed', 'keyboard-reset-send-failed',
+      'mouse-reset-ack-stale-lease', 'keyboard-reset-ack-stale-lease'].includes(recovery.reason)) {
+      clean.reason = recovery.reason;
+    }
+    return Object.keys(clean).length ? clean : null;
+  }
   // localStorage is also persistence: retain failure measurements, never raw IDs or UI content.
   function runtimeDiagnosticForStorage(payload, metricNames = []) {
     if (!payload.diagnosticId) return clone(payload); // Legacy entries retain their existing compatibility path.
@@ -166,6 +219,7 @@
         .map(name => [name, safeNumber(snapshot.outcomes?.[name]) || 0])),
     } : null;
     const trace = payload.inputTrace || {};
+    const recovery = compactRecoveryFlags(payload.inputState?.recovery);
     const rawReceipt = payload.logReceipt && typeof payload.logReceipt === 'object' ? payload.logReceipt : null;
     const receiptStates = ['empty', 'valid', 'unknown', 'truncated', 'failed'];
     const logReceipt = rawReceipt && receiptStates.includes(rawReceipt.state) ? {
@@ -192,10 +246,11 @@
       } : {}),
     } : undefined;
     const diagnosticAdmission = sanitizeDiagnosticAdmission(payload.traceSummary?.diagnosticAdmission);
-    return { schemaVersion: 3, diagnosticId: digest(payload.diagnosticId), reason: payload.reason,
-      trigger: payload.trigger, connectionAttemptId: storageHash(payload.connectionAttemptId),
+    return { schemaVersion: 3, diagnosticId: digest(payload.diagnosticId), reason: diagnosticReportReason(payload.reason),
+      trigger: ['manual', 'auto-failure'].includes(payload.trigger) ? payload.trigger : null,
+      connectionAttemptId: storageHash(payload.connectionAttemptId),
       captured: clone(payload.captured), build: clone(payload.build), latencyStatus: payload.latencyStatus,
-      latency: latency(payload.latency), inputState: {},
+      latency: latency(payload.latency), inputState: recovery ? { recovery } : {},
       ...(logReceipt ? { logReceipt } : {}),
       ...(payload.traceSummary?.controlHeartbeat || frameTrace || diagnosticAdmission ? { traceSummary: {
         ...(payload.traceSummary?.controlHeartbeat
@@ -205,7 +260,8 @@
       } } : {}),
       inputTrace: { schemaVersion: 3, traceNowMs: safeNumber(trace.traceNowMs),
         counters: Object.fromEntries(Object.entries(trace.counters || {}).filter(([key, value]) => /^[a-zA-Z]{1,40}$/.test(key) && Number.isSafeInteger(value) && value >= 0)),
-        events: (trace.events || []).slice(-256).map(event => ({ at: safeNumber(event.at), inputIdHash: digest(event.inputIdHash) })) },
+        events: (trace.events || []).slice(-256).map(event => ({ at: safeNumber(event.at), inputIdHash: digest(event.inputIdHash),
+          ...compactResetTrace(event) })) },
       startup: { dataChannelWatchdog: sanitizeDataChannelWatchdog(payload.startup?.dataChannelWatchdog), signalingFailure: sanitizeSignalingFailure(payload.startup?.signalingFailure) }, resources: null, truncation: clone(payload.truncation || { dropped: 0 }),
       scopeEnded: { events: (payload.scopeEnded?.events || []).map(event => ({ eventIdHash: digest(event.eventIdHash), endedAtMs: event.endedAtMs, snapshot: latency(event.snapshot) })),
         dropped: payload.scopeEnded?.dropped || 0 },
@@ -278,5 +334,7 @@
     sanitizeDiagnosticAdmission, createRuntimeDiagnosticBuilder, boundRuntimeDiagnostic,
     runtimeDiagnosticForStorage, runtimeDiagnosticBytes: bytes };
   Object.assign(global, api);
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { ...api, compactResetTrace, compactRecoveryFlags, diagnosticReportReason };
+  }
 }(typeof globalThis !== 'undefined' ? globalThis : this));

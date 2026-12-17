@@ -63,7 +63,8 @@ function makeTarget(extra = {}) {
   return target;
 }
 
-function loadRecoveryFixture({ touchPoints = 0, channels = 'both', onIncident = () => {}, latency = false } = {}) {
+function loadRecoveryFixture({ touchPoints = 0, channels = 'both', onIncident = () => {}, latency = false,
+  requestFrame = callback => callback() } = {}) {
   let now = 1000;
   let nextTimerId = 0;
   const timers = new Map();
@@ -125,7 +126,7 @@ function loadRecoveryFixture({ touchPoints = 0, channels = 'both', onIncident = 
     localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
     performance: { now: () => now },
     getComputedStyle: () => ({ objectFit: 'contain' }),
-    requestAnimationFrame: (callback) => callback(),
+    requestAnimationFrame: requestFrame,
     setTimeout(callback, delay = 0) {
       const id = ++nextTimerId;
       timers.set(id, { callback, due: now + Number(delay || 0) });
@@ -1074,6 +1075,20 @@ test('recovery API unlocks a click and key only after both owned reset ACKs', ()
   ]);
 });
 
+test('authoritative expiry during a drag cannot enqueue another reset on the revoked lease', () => {
+  const h = loadRecoveryFixture();
+  h.context.Diagnostic.cancelLeaseResets = scope => h.trace.cancelLeaseResets(scope);
+  h.pointer('pointerdown');
+  h.ack(h.writes().at(-1));
+  const before = h.writes().length;
+  h.WebRTC.handleControlState({ state: 'REVOKING', controller: false, reason: 'lease-expired', leaseEpoch: 8 });
+  assert.equal(h.writes().length, before);
+  assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+  assert.equal(h.Input._pressedMouseButtons.size, 0);
+  h.advance(3500);
+  assert.equal(h.trace.snapshot().counters.ackTimeoutCount, 0);
+});
+
 test('in-flight surface ACKs after blur recover into fresh desktop mouse and key input', () => {
   const h = loadRecoveryFixture();
   h.pointer('pointerdown');
@@ -1175,6 +1190,374 @@ test('DataChannel loss claims the transport keyboard reset without duplicating i
   assert.equal(resets.filter((payload) => payload.type === 'mouse').length, 1);
   resets.forEach((payload) => h.ack(payload));
   assert.equal(h.Input.getDiagnosticState().recovery.state, 'recovered');
+});
+
+function deliverInputAck(h, write, overrides = {}) {
+  const source = h.sent.find(e => e.payload === write)?.event === 'input'
+    ? { transport: 'socket', socket: h.WebRTC.socket }
+    : { transport: 'datachannel', dataChannel: h.WebRTC.inputChannel };
+  const ack = { type: 'input_ack', schemaVersion: 2, inputType: write.type,
+    inputIds: write.inputIds, leaseEpoch: write.leaseEpoch, appliedSeq: write.seq,
+    status: 'applied', ...overrides };
+  h.WebRTC.acceptObservedInputAck(ack, source);
+}
+
+for (const transport of ['socket', 'both']) {
+  for (const kind of ['mouse-future', 'mouse-extra-id', 'keyboard-extra-id', 'mouse-attempt', 'keyboard-attempt']) {
+    test(`a malformed ${kind} reset ACK cannot change either ledger or unlock recovery (${transport})`, () => {
+      const h = loadRecoveryFixture({ channels: transport });
+      h.Input.mobileTextInputAdapter.invalidateContext('test');
+      h.Input.requestInputRecovery({ source: 'auto' });
+      const resets = h.inputs().filter(p => p.action === 'reset');
+      const target = resets.find(p => kind.startsWith(p.type));
+      assert.equal(target.seq, 1);
+      const invalid = kind === 'mouse-future' ? { appliedSeq: 101 }
+        : kind.endsWith('-attempt') ? { connectionAttemptId: 'previous-attempt' }
+        : { inputIds: [...target.inputIds, 'unrelated-write'] };
+      deliverInputAck(h, target, invalid);
+      assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 2);
+      assert.equal(h.Input._recoveryCycle.mouseConfirmed, false);
+      assert.equal(h.Input._recoveryCycle.keyboardConfirmed, false);
+      deliverInputAck(h, resets.find(p => p !== target));
+      assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+      assert.equal(h.Input._recoveryCycle.state, 'waiting');
+      deliverInputAck(h, target);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+      assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 0);
+    });
+  }
+}
+
+async function floodWheel(h, touch = false) {
+  if (touch) {
+    h.Input.bindTouchAdapter(h.video);
+    h.pointer('pointerdown', { pointerType: 'touch', pointerId: 1, isPrimary: true });
+    h.pointer('pointerdown', { pointerType: 'touch', pointerId: 2 });
+  }
+  for (let i = 1; i <= 40; i++) {
+    if (touch) h.pointer('pointermove', { pointerType: 'touch', pointerId: 2, clientY: 300 + i * 2 });
+    else h.video.dispatch('wheel', { clientX: 400, clientY: 300, deltaX: 0, deltaY: 1 });
+    await Promise.resolve();
+    h.advance(16);
+  }
+}
+
+for (const touch of [false, true]) {
+  test(`slow wheel ACKs keep one coalesced slot and reserve keyboard/reset capacity (touch=${touch})`, async () => {
+    const h = loadRecoveryFixture({ touchPoints: touch ? 5 : 0 });
+    await floodWheel(h, touch);
+    const wheels = () => h.inputs().filter(p => p.action === 'wheel');
+    assert.equal(wheels().length, 16);
+    assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 16);
+    assert.equal(h.Input._recoveryCycle.state, 'idle');
+    assert.equal(h.sent.some(e => e.event === 'control-release'), false);
+    assert.equal(h.Input._pendingWheel.deltaY, 24);
+    h.keydown();
+    assert.equal(h.inputs().at(-1).action, 'key');
+    deliverInputAck(h, wheels()[8]);
+    await Promise.resolve();
+    assert.equal(wheels().length, 17);
+    assert.equal(wheels().at(-1).seq, 17);
+    assert.equal(wheels().at(-1).payload.deltaY, 24);
+    assert.equal(h.Input._pendingWheel, null);
+    deliverInputAck(h, wheels().at(-1));
+    h.Input.setKeyboardDataChannelAvailable(false);
+    const resets = h.inputs().filter(p => p.action === 'reset');
+    assert.equal(resets.length, 2);
+    resets.forEach(p => deliverInputAck(h, p));
+    h.advance(4000);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+    assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 0);
+    assert.equal(wheels().length, 17);
+  });
+}
+
+for (const boundary of ['blur', 'disconnect', 'attempt', 'recovery', 'lease']) {
+  test(`backpressured wheel cannot replay across ${boundary}`, async () => {
+    const h = loadRecoveryFixture();
+    await floodWheel(h);
+    const wheels = h.inputs().filter(p => p.action === 'wheel');
+    assert.equal(wheels.length, 16);
+    if (boundary === 'blur') h.blur();
+    if (boundary === 'disconnect') h.WebRTC.freezeControl('signal-disconnect');
+    if (boundary === 'attempt') {
+      h.WebRTC.currentConnectionAttemptId = 'wheel-attempt-2';
+      h.Input.onConnectionAttemptChanged('wheel-attempt-2');
+    }
+    if (boundary === 'recovery') h.Input.setKeyboardDataChannelAvailable(false);
+    if (boundary === 'lease') h.Input.setControlLease({ leaseId: 'new-wheel-lease', leaseEpoch: 8 });
+    assert.equal(h.Input._pendingWheel, null);
+    deliverInputAck(h, wheels.at(-1));
+    h.inputs().filter(p => p.action === 'reset').forEach(p => deliverInputAck(h, p));
+    await Promise.resolve();
+    h.advance(100);
+    assert.equal(h.inputs().filter(p => p.action === 'wheel').length, 16);
+  });
+}
+
+test('keyboard ACK frees a shared wheel slot and an unconfirmed wheel is never resubmitted', async () => {
+  const h = loadRecoveryFixture();
+  h.keydown();
+  const key = h.inputs().at(-1);
+  await floodWheel(h);
+  const wheels = () => h.inputs().filter(p => p.action === 'wheel');
+  assert.equal(wheels().length, 15);
+  assert.equal(h.Input._pendingWheel.deltaY, 25);
+  deliverInputAck(h, key);
+  await Promise.resolve();
+  assert.equal(wheels().length, 16);
+  assert.equal(wheels().at(-1).payload.deltaY, 25);
+  deliverInputAck(h, key);
+  await Promise.resolve();
+  h.advance(3001);
+  assert.equal(wheels().length, 16);
+  assert.equal(h.inputs().filter(p => p.action === 'reset').length, 2);
+  assert.equal(h.Input._recoveryCycle.state, 'waiting');
+  assert.equal(h.sent.filter(e => e.event === 'control-release').length, 0);
+});
+
+for (const boundary of ['lease', 'recovery', 'during-recovery']) {
+  test(`a pending touch frame cannot carry a wheel past ${boundary}`, () => {
+    const frames = [];
+    const h = loadRecoveryFixture({ touchPoints: 5, requestFrame: callback => frames.push(callback) });
+    h.pointer('pointerdown', { pointerType: 'touch', pointerId: 1, isPrimary: true });
+    h.pointer('pointerdown', { pointerType: 'touch', pointerId: 2 });
+    if (boundary === 'during-recovery') h.Input.setKeyboardDataChannelAvailable(false);
+    h.pointer('pointermove', { pointerType: 'touch', pointerId: 2, clientY: 340 });
+    assert.equal(h.Input._touchAdapters.get(h.video).getSnapshot().wheelPending, true);
+    if (boundary === 'lease') h.Input.setControlLease({ leaseId: 'new-wheel-lease', leaseEpoch: 8 });
+    if (boundary === 'recovery') h.Input.setKeyboardDataChannelAvailable(false);
+    h.inputs().filter(p => p.action === 'reset').forEach(p => deliverInputAck(h, p));
+    frames.forEach(cb => cb());
+    assert.equal(h.inputs().some(p => p.action === 'wheel'), false);
+  });
+}
+
+for (const type of ['command', 'keyboard']) {
+  test(`a full budget rejects ${type} and unsent resets as input-capacity, never an ACK timeout`, () => {
+    const h = loadRecoveryFixture();
+    for (let i = 0; i < 32; i++) assert.ok(h.Input.sendInput('command', 'copy', {}));
+    if (type === 'command') assert.equal(h.Input.sendInput('command', 'copy', {}), null);
+    else h.keydown();
+    assert.equal(h.Input.getDiagnosticState().recovery.reason, 'input-capacity');
+    assert.equal(h.sent.filter(e => e.event === 'control-release').length, 1);
+    assert.equal(h.sent.filter(e => e.payload?.action === 'reset').length, 0);
+    assert.equal(h.WebRTC._quarantinedInputChannel == null, true);
+  });
+}
+
+for (const fault of ['dc-full', 'sequence-gap', 'socket-sequence-gap', 'future-sequence']) {
+  for (const first of ['keyboard', 'mouse']) {
+    test(`internal keyboard reset joins a single recovery without focus or paint (${fault}, ${first} first)`, () => {
+      const h = loadRecoveryFixture({ channels: fault === 'socket-sequence-gap' ? 'socket' : 'both' });
+      if (fault === 'dc-full') h.WebRTC.inputChannel.bufferedAmount = 524289;
+      h.keydown();
+      if (fault === 'future-sequence') deliverInputAck(h, h.inputs().at(-1), { appliedSeq: 45 });
+      else if (fault !== 'dc-full') deliverInputAck(h, h.inputs().at(-1), { status: 'sequence-gap', appliedSeq: 0 });
+      else h.WebRTC.inputChannel.bufferedAmount = 0;
+      const resets = h.inputs().filter(p => p.action === 'reset');
+      assert.deepEqual(resets.map(p => p.type).sort(), ['keyboard', 'mouse']);
+      assert.equal(h.Input._recoveryCycle.state, 'waiting');
+      deliverInputAck(h, resets.find(p => p.type === first));
+      assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+      assert.equal(h.Input.sendInput('command', 'copy', {}), null);
+      assert.equal(h.Input.sendInput('mouse', 'down', { button: 'left' }), null);
+      deliverInputAck(h, resets.find(p => p.type !== first));
+      h.advance(60000);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+      assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 0);
+      assert.equal(h.inputs().filter(p => p.action === 'reset').length, 2);
+      const before = h.inputs().length;
+      h.keydown();
+      assert.equal(h.inputs().length, before + 1);
+    });
+  }
+}
+
+test('keyboard mode changes and controller-detected Shift mismatches each reconcile both reset acknowledgements', () => {
+  const h = loadRecoveryFixture();
+  h.Input.keyboardController.setMode('windows');
+  const modeResets = h.inputs().filter(p => p.action === 'reset');
+  assert.deepEqual(modeResets.map(p => p.type).sort(), ['keyboard', 'mouse']);
+  modeResets.forEach(p => deliverInputAck(h, p));
+  assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+  assert.equal(h.Input.keyboardController.getSnapshot().mode, 'windows');
+  const before = h.inputs().length;
+  h.keydown({ code: 'ShiftLeft', key: 'Shift', shiftKey: true });
+  h.keyup({ code: 'ShiftLeft', key: 'Shift', getModifierState: name => name === 'Shift' });
+  const resets = h.inputs().slice(before).filter(p => p.action === 'reset');
+  assert.deepEqual(resets.map(p => p.type).sort(), ['keyboard', 'mouse']);
+  resets.forEach(p => deliverInputAck(h, p));
+  assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+});
+
+function restoreLease(h, lease) {
+  h.WebRTC.socket.connected = true;
+  h.WebRTC.socket.id = 'rebound-socket';
+  h.WebRTC.controlState = { ...h.WebRTC.controlState, controller: true, lease, state: 'ACTIVE' };
+  h.Input.setControlLease(lease);
+  h.Input.setActive(true);
+}
+
+test('same socket ID rebind retires both old resets while retaining the lease sequence', () => {
+  const h = loadRecoveryFixture();
+  h.WebRTC.socket.id = 'rebound-socket';
+  const lease = h.Input.activeControlLease;
+  h.Input.mobileTextInputAdapter.invalidateContext('test');
+  h.Input.requestInputRecovery({ source: 'auto' });
+  const old = h.inputs().filter(p => p.action === 'reset');
+  assert.equal(old.length, 2);
+  h.WebRTC.socket.connected = false;
+  h.WebRTC.freezeControl('signal-disconnect');
+  assert.equal(h.ack(old.find(p => p.type === 'keyboard')).status, 'stale');
+  const count = h.inputs().length;
+  restoreLease(h, lease);
+  const fresh = h.inputs().slice(count);
+  assert.equal(fresh.length, 2);
+  for (const write of old) {
+    const next = fresh.find(p => p.type === write.type);
+    assert.equal(next.action, 'reset');
+    assert.notDeepEqual(next.inputIds, write.inputIds);
+    assert.ok(next.seq > write.seq);
+    deliverInputAck(h, write);
+  }
+  assert.equal(h.Input._recoveryCycle.keyboardConfirmed, false);
+  assert.equal(h.Input._recoveryCycle.mouseConfirmed, false);
+  fresh.forEach(p => deliverInputAck(h, p));
+  assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+  assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 0);
+});
+
+for (const delay of [100, 4000]) {
+  for (const kind of ['rebind', 'new-lease']) {
+    test(`pointer held at signaling loss retires the old reset and recovers (${kind}, ${delay}ms)`, () => {
+      const h = loadRecoveryFixture();
+      h.WebRTC.socket.id = 'first-socket';
+      const oldLease = h.Input.activeControlLease;
+      h.pointer('pointerdown');
+      deliverInputAck(h, h.inputs().at(-1));
+      h.WebRTC.socket.connected = false;
+      h.WebRTC.freezeControl('signal-disconnect');
+      const reset = h.inputs().at(-1);
+      assert.equal(reset.action, 'reset');
+      h.advance(48);
+      deliverInputAck(h, reset);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+      assert.match(h.elements.get('inputRecoveryNoticeText').textContent, /信令|连接/);
+      h.advance(delay);
+      const count = h.inputs().length;
+      if (kind === 'new-lease') h.Input.setControlLease(null);
+      restoreLease(h, kind === 'new-lease' ? { leaseId: 'different-lease', leaseEpoch: 9 } : oldLease);
+      const next = h.inputs().slice(count);
+      assert.deepEqual(next.map(p => p.type).sort(), ['keyboard', 'mouse']);
+      for (const write of next) assert.equal(write.action, 'reset');
+      assert.notDeepEqual(next.find(p => p.type === 'mouse').inputIds, reset.inputIds);
+      deliverInputAck(h, reset);
+      deliverInputAck(h, next[1]);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+      deliverInputAck(h, next[0]);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+      h.advance(5000);
+      assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+      assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 0);
+      assert.equal(h.sent.some(e => e.event === 'control-release'), false);
+    });
+  }
+}
+
+for (const kind of ['suspended', 'expired', 'expired-composition']) {
+  test(`automatic regrant keeps the local draft isolated until explicit review (${kind})`, () => {
+    const h = loadRecoveryFixture({ touchPoints: 5 });
+    const mobile = h.elements.get('mobileTextInput');
+    h.pointer('pointerdown');
+    h.elements.get('mobileTextInputBtn').dispatch('click');
+    if (kind === 'expired-composition') mobile.dispatch('compositionstart');
+    mobile.value = 'review-offline\u200b';
+    mobile.dispatch('input');
+    if (kind === 'suspended') {
+      h.WebRTC.socket.connected = false;
+      h.WebRTC.freezeControl('signal-disconnect');
+    } else {
+      h.Input.onControlLeaseExpired();
+      h.Input.setActive(false);
+    }
+    for (const state of ['FREE', 'GRANTING']) {
+      h.WebRTC.controlState = { state, reason: 'lease-expired', hostOnline: true, controller: false };
+      h.Input.setControlLease(null);
+      assert.equal(mobile.value, 'review-offline\u200b');
+      assert.equal(h.elements.get('inputRecoveryDraftBtn').hidden, false);
+      if (state === 'FREE') {
+        assert.match(h.elements.get('inputRecoveryNoticeText').textContent, /过期|连接/);
+        assert.equal(h.elements.get('inputRecoveryControlBtn').hidden, false);
+      }
+    }
+    const count = h.inputs().length;
+    restoreLease(h, { leaseId: 'draft-recovery', leaseEpoch: 9 });
+    if (kind === 'expired-composition') {
+      assert.equal(h.inputs().length, count);
+      mobile.dispatch('compositionend');
+    }
+    const next = h.inputs().slice(count);
+    assert.deepEqual(next.map(p => p.type).sort(), ['keyboard', 'mouse']);
+    next.forEach(p => deliverInputAck(h, p));
+    h.advance(4000);
+    assert.equal(mobile.value, 'review-offline\u200b');
+    const adapter = h.Input.mobileTextInputAdapter;
+    assert.equal(adapter.getSnapshot().hasPending, true);
+    assert.equal(adapter.retryPending(), false);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+    assert.equal(h.inputs().some(p => p.action === 'text'), false);
+    h.elements.get('mobileInputDiscardBtn').dispatch('click');
+    assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+  });
+}
+
+test('recovery UI distinguishes expiry, reset, offline and another owner from a local input fault', () => {
+  const h = loadRecoveryFixture();
+  const w = h.WebRTC;
+  w.socket.id = 'local-viewer';
+  const intent = w._rememberControlAcquireIntent();
+  intent.expiredEpoch = h.Input.activeControlLease.leaseEpoch;
+  intent.waiting = true;
+  h.Input.onControlLeaseExpired();
+  h.Input.setControlLease(null);
+  const message = h.elements.get('inputRecoveryNoticeText');
+  const control = h.elements.get('inputRecoveryControlBtn');
+  const check = (state, pattern, disabled) => {
+    w.controlState = { controller: false, hostOnline: true, ...state };
+    h.Input.updateInputRecoveryUI();
+    assert.match(message.textContent, pattern);
+    assert.doesNotMatch(message.textContent, /输入上下文未确认/);
+    assert.equal(control.disabled, disabled);
+    assert.equal(h.elements.get('inputRecoveryRetryBtn').hidden, true);
+  };
+  check({ state: 'REVOKING', reason: 'lease-expired' }, /过期.*自动/, true);
+  check({ state: 'REVOKING', reason: 'reset-blocked' }, /主机尚未确认/, true);
+  check({ state: 'FREE', hostOnline: false }, /主机离线/, true);
+  w._cancelControlAcquireIntent();
+  check({ state: 'FREE', reason: 'lease-expired' }, /过期.*点击/, false);
+  assert.equal(control.textContent, '请求控制');
+  check({ state: 'ACTIVE', controllerViewerId: 'other-viewer' }, /其他页面/, false);
+  assert.equal(control.textContent, '请求接管');
+});
+
+test('explicit release during recovery cancels local draft ownership before a later grant', () => {
+  const h = loadRecoveryFixture({ touchPoints: 5 });
+  h.pointer('pointerdown');
+  h.elements.get('mobileTextInputBtn').dispatch('click');
+  const mobile = h.elements.get('mobileTextInput');
+  mobile.value = 'old-context\u200b';
+  mobile.dispatch('input');
+  h.Input.onControlLeaseExpired();
+  h.Input.setControlLease(null);
+  assert.equal(h.Input.mobileTextInputAdapter.getSnapshot().hasPending, true);
+  h.WebRTC.releaseControl('manual');
+  assert.equal(h.Input.mobileTextInputAdapter.getSnapshot().hasPending, false);
+  restoreLease(h, { leaseId: 'next-context-lease', leaseEpoch: 17 });
+  h.advance(4000);
+  assert.equal(h.Input.mobileTextInputAdapter.getSnapshot().hasPending, false);
+  assert.equal(mobile.value, '\u200b');
+  assert.equal(h.inputs().some(p => p.action === 'text'), false);
 });
 
 test('owned reset rejection ACK with a non-adjacent applied prefix fails recovery immediately', () => {
@@ -1616,6 +1999,7 @@ test('a keyboard reset from an old attempt cannot unlock, while the new attempt 
   h.ack(currentMouse);
   h.ack(currentKeyboard);
   assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+  assert.equal(h.Input._getInputBudget().snapshot().pendingCount, 0);
 });
 
 test('a successful recovery closes its budget so a second same-session failure gets one new cycle', () => {

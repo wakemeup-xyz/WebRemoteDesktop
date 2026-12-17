@@ -229,6 +229,9 @@ test('control heartbeat failure snapshot survives core, deferred, replay and pri
       consecutiveTimeouts: 0, reconnectThreshold: 2, currentScopeSequence: 4, lastAcknowledgedSequence: 3 };
     context.WebRTC.getControlHeartbeatSnapshot = () => ({ ...heartbeat, lastFailureAgeMs: 500,
       lastFailure: { ...heartbeat, reason: 'ack-timeout', consecutiveTimeouts: 2, leaseId: 'HEARTBEAT_PRIVATE_CANARY',
+        sendGapMs: 3290, tickDelayMs: 290, timeoutDelayMs: 80, hiddenAtSend: true, hiddenAtTimeout: false,
+        sendTransport: 'websocket', sendQueuedPackets: 2, sendBufferedBytes: 15,
+        timeoutQueuedPackets: 4, timeoutBufferedBytes: 200,
         lastFailure: { reason: 'HEARTBEAT_PRIVATE_CANARY' } }, socket: 'HEARTBEAT_PRIVATE_CANARY' });
     const Diagnostic = loadScript('diagnostic.js', context, 'Diagnostic');
     const critical = Diagnostic.buildRuntimeDiagnostic({ reason: 'manual' });
@@ -266,6 +269,16 @@ test('control heartbeat failure snapshot survives core, deferred, replay and pri
       assert.equal(observed.lastAcknowledgedSequence, 3);
       assert.equal(observed.maxAckRttMs, 2400);
       assert.equal(observed.lastFailureAgeMs, 500);
+      assert.equal(observed.lastFailure.sendGapMs, 3290);
+      assert.equal(observed.lastFailure.tickDelayMs, 290);
+      assert.equal(observed.lastFailure.timeoutDelayMs, 80);
+      assert.equal(observed.lastFailure.hiddenAtSend, true);
+      assert.equal(observed.lastFailure.hiddenAtTimeout, false);
+      assert.equal(observed.lastFailure.sendTransport, 'websocket');
+      assert.equal(observed.lastFailure.sendQueuedPackets, 2);
+      assert.equal(observed.lastFailure.sendBufferedBytes, 15);
+      assert.equal(observed.lastFailure.timeoutQueuedPackets, 4);
+      assert.equal(observed.lastFailure.timeoutBufferedBytes, 200);
       assert.equal(JSON.stringify(report).includes('HEARTBEAT_PRIVATE_CANARY'), false);
     }
   } finally {
@@ -338,7 +351,7 @@ function loadExpiringDualResetDiagnosticFixture({ realUi = true } = {}) {
   };
   assert.equal(f.Input.requestInputRecovery({ source: 'user' }), true);
   assert.equal(writes.filter(row => row.action === 'reset').length, 2);
-  return { ...f, releases, advance(ms) {
+  return { ...f, releases, writes, advance(ms) {
     now += ms;
     let timer;
     while ((timer = [...timers].find(([, entry]) => entry.due <= now))) {
@@ -347,6 +360,62 @@ function loadExpiringDualResetDiagnosticFixture({ realUi = true } = {}) {
     }
   } };
 }
+
+for (const order of ['mouse', 'keyboard']) {
+  test(`real deferred ACKs retain both owners across completion and redaction (${order} first)`, () => {
+    const f = loadExpiringDualResetDiagnosticFixture();
+    const { Input, Diagnostic, context } = f;
+    context.document.querySelector = () => null;
+    const rtc = context.WebRTC;
+    const viewer = loadScript('webrtc.js', context, 'WebRTC');
+    Object.assign(viewer, rtc);
+    context.window.WebRTC = viewer;
+    const receive = viewer.acceptObservedInputAck.bind(viewer);
+    const socket = context.WebRTC.socket;
+    const messages = [order, order === 'mouse' ? 'keyboard' : 'mouse'].map(type => {
+      const payload = f.writes.find(write => write.type === type);
+      return { type: 'input_ack', schemaVersion: 2, inputType: type, leaseEpoch: 7,
+        status: 'applied', appliedSeq: payload.seq, inputIds: payload.inputIds };
+    });
+    receive({ ...messages[0], accepted: true }, { transport: 'datachannel', dataChannel: {} });
+    assert.equal(Input._recoveryCycle.state, 'waiting');
+    assert.equal(Diagnostic.getInputTraceSnapshot().counters.pendingAckCount, 2);
+    for (const message of messages) receive(message, { transport: 'socket', socket });
+    assert.equal(Input._recoveryCycle.state, 'recovered');
+    const report = Diagnostic.buildConnectionDiagnostic({ trigger: 'auto-failure', reason: 'dc-closed' });
+    const { redactDiagnosticPayload } = require('../../signal-server/lib/diagnostic');
+    for (const payload of [report, context.runtimeDiagnosticForStorage(report), redactDiagnosticPayload(report)]) {
+      const acks = payload.inputTrace.events.filter(event => event.stage === 'ack');
+      assert.equal(payload.reason, 'dc-closed');
+      assert.equal(payload.inputState.recovery.contextRecoveryRequired, false);
+      assert.equal(payload.inputState.recovery.pendingWithoutLease, false);
+      assert.equal(acks.length, 3);
+      assert.equal(acks[0].accepted, false, 'wire flag is not the Viewer decision');
+      assert.equal(acks[0].wireAccepted, true);
+      assert.equal(acks[0].cycleOwned, false);
+      assert.equal(acks[0].decision, 'source-mismatch');
+      assert.equal(acks[0].receivingTransport, 'datachannel');
+      for (const event of acks.slice(1)) {
+        assert.equal(event.receivingTransport, 'socket');
+        assert.equal(event.decision, 'accepted');
+        assert.equal(event.cycleOwned, true);
+        assert.equal(event.accepted, true);
+      }
+      assert.doesNotMatch(JSON.stringify(payload), /LEASE_PRIVATE_CANARY/);
+    }
+  });
+}
+
+test('core trace retires invalidated reset waits while keeping the recovery gate closed', () => {
+  const { Diagnostic, Input, writes, context } = loadExpiringDualResetDiagnosticFixture();
+  const scope = { leaseEpoch: 7, connectionAttemptId: context.WebRTC.currentConnectionAttemptId };
+  const mouse = writes.find(write => write.type === 'mouse');
+  assert.equal(Diagnostic.cancelInputReset({ ...scope, seq: mouse.seq, inputType: 'mouse',
+    inputId: mouse.inputIds[0], reason: 'wrong-attempt' }), 1);
+  assert.equal(Diagnostic.cancelLeaseResets({ ...scope, reason: 'lease-expired' }), 1);
+  assert.equal(Diagnostic.getInputTraceSnapshot().counters.pendingAckCount, 0);
+  assert.equal(Input._recoveryCycle.state, 'waiting', 'diagnostics never own control state');
+});
 
 for (const realUi of [true, false]) {
   test(`real dual-reset timeout captures the owned scope before snapshot reentry releases control (UI=${realUi})`, async () => {

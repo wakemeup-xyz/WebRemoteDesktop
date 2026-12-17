@@ -150,7 +150,21 @@
       pendingWheel = null;
       if (generation === frameGeneration) traced(null, () => sendMouse('wheel', wheel));
     };
-    const queueWheel = (dx, dy, point) => { if (!pendingWheel) pendingWheel = { relX: point.relX, relY: point.relY, deltaX: 0, deltaY: 0 }; pendingWheel.relX = point.relX; pendingWheel.relY = point.relY; pendingWheel.deltaX += Number(dx) || 0; pendingWheel.deltaY += Number(dy) || 0; if (wheelFrame !== null) return; wheelFrame = requestFrame(flushWheel); };
+    function discardPendingWheel() { pendingWheel = null; wheelFrame = null; }
+    function flushPending() {
+      if (!pendingWheel || wheelFrame !== null) return;
+      const owner = {};
+      wheelFrame = owner;
+      requestFrame(() => { if (wheelFrame === owner) flushWheel(); });
+    }
+    const queueWheel = (dx, dy, point) => {
+      if (!pendingWheel) pendingWheel = { deltaX: 0, deltaY: 0 };
+      pendingWheel.relX = point.relX;
+      pendingWheel.relY = point.relY;
+      pendingWheel.deltaX += Number(dx) || 0;
+      pendingWheel.deltaY += Number(dy) || 0;
+      flushPending();
+    };
     function pointerdown(event) {
       if (event.pointerType !== 'touch') return;
       const traceEventId = traceDom(event, 'down', 'down', true);
@@ -307,9 +321,8 @@
       activeButton = null;
       return up || inputId;
     }
-    function flushPending() { if (pendingWheel && wheelFrame === null) wheelFrame = requestFrame(flushWheel); }
     function getSnapshot() { return { state, bound, pointerCount: pointers.size, primaryActive: primaryId !== null, activeButton, pendingReset: resetSent, wheelPending: Boolean(pendingWheel) }; }
-    return { bind, unbind, reset, rearm, clickButton, flushPending, getSnapshot };
+    return { bind, unbind, reset, rearm, clickButton, flushPending, discardPendingWheel, getSnapshot };
   }
   return { STATES, create };
 }));

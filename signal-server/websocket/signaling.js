@@ -177,6 +177,20 @@ function setupSignaling(io, options = {}) {
     && connections.viewers.get(socket.id) === socket
     && socket._wrdDisconnected !== true
     && socket._wrdRebindPending !== true);
+  // Only called after v2 envelope validation. A refused reset never reached
+  // the Host, so it cannot have an applied sequence or an input-ack. Echo
+  // only the sender's own unambiguous request, never the current authority.
+  function rejectValidatedReset(socket, data, reason) {
+    if (data.action !== 'reset' || (data.type !== 'keyboard' && data.type !== 'mouse')
+      || !isValidConnectionAttemptId(data.connectionAttemptId) || data.leaseId.length > 128
+      || data.inputIds.length !== 1 || typeof data.inputIds[0] !== 'string'
+      || !isActiveViewerSocket(socket)) return;
+    socket.emit('input-reset-rejected', {
+      schemaVersion: 1, status: 'rejected', reason, inputType: data.type,
+      leaseEpoch: data.leaseEpoch, seq: data.seq, connectionAttemptId: data.connectionAttemptId,
+      inputIds: [data.inputIds[0]],
+    });
+  }
   const issueProofAdmission = () => instanceRuntime.issueProofAdmission();
   const admitProofViewer = (admission, socketId) => instanceRuntime.admitProofViewer(admission, socketId);
   const noteHumanViewerAdmission = () => instanceRuntime.noteHumanViewerAdmission();
@@ -256,15 +270,20 @@ function setupSignaling(io, options = {}) {
       received: 0, accepted: 0, rejected: 0, ackRequested: 0, ackEnqueued: 0,
       lastReceivedAt: null, lastAcceptedAt: null, lastGrantAt: null, maxReceiveGapMs: 0, leaseEpoch: null,
       scopeAttemptSequence: null, lastAcceptedHeartbeatSeq: null, lastAckEnqueuedHeartbeatSeq: null,
+      lastReceivedHeartbeatSeq: null, lastReceivedLeaseEpoch: null,
+      lastReceiveGapMs: null, rejectionReported: false,
     };
   }
   function observeControlHeartbeat(socket, data, result, ackScopeMatches = false) {
     const now = heartbeatNow();
     const observation = controlHeartbeatObservation(socket);
-    if (observation.lastReceivedAt !== null) {
-      observation.maxReceiveGapMs = Math.max(observation.maxReceiveGapMs,
-        heartbeatCount(now - observation.lastReceivedAt));
-    }
+    observation.lastReceiveGapMs = observation.lastReceivedAt === null
+      ? null : heartbeatCount(now - observation.lastReceivedAt);
+    observation.maxReceiveGapMs = Math.max(observation.maxReceiveGapMs, observation.lastReceiveGapMs ?? 0);
+    observation.lastReceivedHeartbeatSeq = Number.isSafeInteger(data.heartbeatSeq) && data.heartbeatSeq >= 1
+      ? data.heartbeatSeq : null;
+    observation.lastReceivedLeaseEpoch = Number.isSafeInteger(data.leaseEpoch) && data.leaseEpoch >= 1
+      ? data.leaseEpoch : null;
     observation.lastReceivedAt = now;
     observation.received = heartbeatCount(observation.received + 1);
     const counter = result.ok ? 'accepted' : 'rejected';
@@ -288,10 +307,14 @@ function setupSignaling(io, options = {}) {
     if (!observation) return;
     const now = heartbeatNow();
     const payload = { domain: 'control', event: 'control_heartbeat_observed',
+      correlation: { socketHash: hashCorrelation(socket.id) },
       message: 'Bounded control heartbeat receive and renewal summary', meta: {
         reason, received: observation.received, accepted: observation.accepted, rejected: observation.rejected,
         ackRequested: observation.ackRequested, ackEnqueued: observation.ackEnqueued,
         leaseEpoch: Number.isSafeInteger(observation.leaseEpoch) ? observation.leaseEpoch : null,
+        lastReceivedHeartbeatSeq: observation.lastReceivedHeartbeatSeq,
+        lastReceivedLeaseEpoch: observation.lastReceivedLeaseEpoch,
+        lastReceiveGapMs: observation.lastReceiveGapMs,
         scopeAttemptSequence: observation.scopeAttemptSequence,
         lastAcceptedHeartbeatSeq: observation.lastAcceptedHeartbeatSeq,
         lastAckEnqueuedHeartbeatSeq: observation.lastAckEnqueuedHeartbeatSeq,
@@ -428,14 +451,23 @@ function setupSignaling(io, options = {}) {
     };
     grantDeliveries.set(viewerId, delivery);
     const deliver = () => {
-      if (grantDeliveries.get(viewerId) !== delivery
-        || connections.viewers.get(viewerId) !== delivery.socket
-        || delivery.socket._wrdDisconnected === true) {
+      // A queued callback from a retired lease cannot cancel its successor.
+      if (grantDeliveries.get(viewerId) !== delivery) return;
+      if (!isActiveViewerSocket(delivery.socket)
+        || (delivery.attempt > 0 && !desktopLease.authorize({ viewerId, ...lease }))) {
         clearGrantDelivery(viewerId);
         return;
       }
       delivery.attempt += 1;
       sendGrant(viewerId, lease, { broadcast: delivery.attempt === 1 });
+      if (delivery.attempt > 1) {
+        try {
+          emitControlEvent('control_grant_retry', {
+            viewerId, leaseEpoch: lease.leaseEpoch, attempt: delivery.attempt,
+            reason: 'ack-timeout', finalAttempt: delivery.attempt > grantAckRetryDelaysMs.length,
+          });
+        } catch (_error) { /* observability cannot affect grant delivery */ }
+      }
       // A local test adapter or an in-process transport may deliver the
       // Viewer ACK synchronously from emit(). Do not arm a retry after that
       // acknowledgement has already retired this operation.
@@ -444,14 +476,6 @@ function setupSignaling(io, options = {}) {
         const delay = grantAckRetryDelaysMs[delivery.attempt - 1];
         delivery.timer = setTimeoutFn(deliver, delay);
         delivery.timer?.unref?.();
-        if (delivery.attempt > 1) {
-          try {
-            emitControlEvent('control_grant_retry', {
-              viewerId, leaseEpoch: lease.leaseEpoch, attempt: delivery.attempt,
-              reason: 'ack-timeout',
-            });
-          } catch (_error) { /* observability cannot affect grant delivery */ }
-        }
       } else {
         grantDeliveries.delete(viewerId);
       }
@@ -532,7 +556,7 @@ function setupSignaling(io, options = {}) {
     }
     const meta = {};
     for (const key of [
-      'reason', 'leaseEpoch', 'attempt', 'graceMs', 'connectionAttemptSequence',
+      'reason', 'leaseEpoch', 'attempt', 'finalAttempt', 'graceMs', 'connectionAttemptSequence',
       'rebound', 'leaseHeldForReconnect', 'schemaVersion', 'state', 'reasons', 'generation', 'status',
       'mediaState', 'pageVisibility', 'pageHidden', 'stale', 'released',
       'lastFrameAgeMs', 'lastReceivedAgeMs', 'lastStatsAgeMs', 'lastHeartbeatAgeMs',
@@ -846,7 +870,11 @@ function setupSignaling(io, options = {}) {
     if (!sessionId) return false;
     const binding = viewerSessionBindings.get(sessionId);
     const previous = binding?.socket;
+    // sessionStorage survives a reload, while input and attempt sequences do
+    // not. A fresh Start must pass the Host reset barrier. A retry of a lost
+    // welcome and a genuine resume both retain the server-issued generation.
     if (!previous || previous === socket
+      || previous._wrdViewerAdmissionGeneration !== socket._wrdViewerAdmissionGeneration
       || previous._wrdDisconnected !== true
       || connections.viewers.get(previous.id) !== previous) {
       return false;
@@ -1137,8 +1165,10 @@ function setupSignaling(io, options = {}) {
       && typeof correlationContext.viewerId === 'string') {
       clearGrantDelivery(correlationContext.viewerId);
     }
-    if (reason === 'lease-expired') {
-      for (const viewer of connections.viewers.values()) summarizeControlHeartbeat(viewer, 'lease-expired');
+    // FREE repeats the expiry reason after the Host barrier. Report only
+    // the original transition, scoped to its own controller.
+    if (reason === 'lease-expired' && effect.state === 'REVOKING' && effect.transition) {
+      summarizeControlHeartbeat(connections.viewers.get(correlationContext.viewerId), 'lease-expired');
     }
     const snapshotAfter = (() => {
       // Prefer lease snapshot after the mutation that produced this effect.
@@ -1172,6 +1202,14 @@ function setupSignaling(io, options = {}) {
     if (!viewerSocket || !lease) return;
     const observation = controlHeartbeatObservation(viewerSocket);
     if (observation.leaseEpoch !== lease.leaseEpoch) {
+      // Counts are socket-wide. Do not attribute old timings or ACKs to a
+      // new lease that may never receive a single heartbeat.
+      observation.lastReceivedAt = null;
+      observation.lastAcceptedAt = null;
+      observation.lastReceiveGapMs = null;
+      observation.lastReceivedLeaseEpoch = null;
+      observation.lastReceivedHeartbeatSeq = null;
+      observation.rejectionReported = false;
       observation.scopeAttemptSequence = null;
       observation.lastAcceptedHeartbeatSeq = null;
       observation.lastAckEnqueuedHeartbeatSeq = null;
@@ -1608,6 +1646,7 @@ function setupSignaling(io, options = {}) {
         noteHumanViewerAdmission();
       }
       socket._wrdProofViewer = isProofViewer;
+      socket._wrdViewerAdmissionGeneration = humanAdmission?.generation ?? null;
       socket._wrdDisconnected = false;
       socket._wrdViewerSessionId = normalizeViewerSessionId(socket.handshake?.auth?.viewerSessionId);
       // Hard order: claim map slot → supersede others → only then welcome incoming.
@@ -1634,7 +1673,9 @@ function setupSignaling(io, options = {}) {
         hostCapabilities: getHostCapabilities(),
       });
       emitSignalingLifecycleEvent('signal_socket_connected', socket, {
-        admissionMode: humanAdmission?.mode || (isProofViewer ? 'proof' : 'legacy'),
+        admissionMode: isProofViewer ? 'proof'
+          : socket.handshake.auth?.viewerAdmission?.mode === 'resume' ? 'resume'
+          : socket.handshake.auth?.viewerAdmission?.mode === 'explicit' ? 'explicit' : 'legacy',
         viewerCount: connections.viewers.size,
         rebound,
       });
@@ -1756,22 +1797,36 @@ function setupSignaling(io, options = {}) {
         && progress?.connectionAttemptId === data.connectionAttemptId
         && progress?.connectionAttemptSequence === data.connectionAttemptSequence
         && (!hasHeartbeatScopeFields || scopedHeartbeat));
-      const result = withLeaseExpiry(() => desktopLease.heartbeat({
-        viewerId: socket.id,
-        leaseId: data.leaseId,
-        leaseEpoch: data.leaseEpoch,
-      }));
-      viewerFreshness.observeHeartbeat(socket.id);
-      if (result.ok) clearGrantDelivery(socket.id);
+      // Binding uses monotonic attempt sequences. An earlier sequence (or
+      // a conflicting identity at the binding) cannot renew a newer attempt
+      // on the same lease. Do not reject a first heartbeat racing a new bind.
+      const scopedRejectionShape = scopedHeartbeat
+        && Number.isSafeInteger(data.heartbeatSeq) && data.heartbeatSeq >= 1
+        && Number.isSafeInteger(data.leaseEpoch) && data.leaseEpoch >= 0
+        && isValidConnectionAttemptSequence(data.connectionAttemptSequence)
+        && isValidConnectionAttemptId(data.connectionAttemptId);
+      const retiredAttempt = progress && scopedRejectionShape && data.heartbeatAckVersion === 1
+        && (data.connectionAttemptSequence < progress.connectionAttemptSequence
+          || (data.connectionAttemptSequence === progress.connectionAttemptSequence
+            && data.connectionAttemptId !== progress.connectionAttemptId));
+      const result = withLeaseExpiry(() => retiredAttempt
+        ? { ok: false, reason: 'wrong-attempt' }
+        : desktopLease.heartbeat({
+          viewerId: socket.id,
+          leaseId: data.leaseId,
+          leaseEpoch: data.leaseEpoch,
+        }));
+      if (result.ok) {
+        viewerFreshness.observeHeartbeat(socket.id);
+        clearGrantDelivery(socket.id);
+      }
       const observation = observeControlHeartbeat(socket, data, result, ackScopeMatches);
-      if (!result.ok && observation.rejected === 1) summarizeControlHeartbeat(socket, 'rejected');
       if (!result.ok) {
+        if (!observation.rejectionReported) {
+          observation.rejectionReported = true;
+          summarizeControlHeartbeat(socket, 'rejected');
+        }
         const rejection = { schemaVersion: 1, reason: result.reason };
-        const scopedRejectionShape = scopedHeartbeat
-          && Number.isSafeInteger(data.heartbeatSeq) && data.heartbeatSeq >= 1
-          && Number.isSafeInteger(data.leaseEpoch) && data.leaseEpoch >= 0
-          && isValidConnectionAttemptId(data.connectionAttemptId)
-          && isValidConnectionAttemptSequence(data.connectionAttemptSequence);
         if (scopedRejectionShape) {
           rejection.heartbeatScopeVersion = 1;
           rejection.heartbeatScopeId = data.heartbeatScopeId;
@@ -1814,11 +1869,17 @@ function setupSignaling(io, options = {}) {
     });
 
     socket.on('control-release', (data = {}) => {
-      if (role !== 'viewer' || !isActiveViewerSocket(socket)) return;
-      const result = withLeaseExpiry(() => desktopLease.beginRelease({
+      if (role !== 'viewer' || !isActiveViewerSocket(socket) || !data || typeof data !== 'object') return;
+      dispatchLeaseExpiry();
+      // Legacy clients omit both fields. A scoped release is never a request
+      // to relinquish a newer grant, even when delivered on the same socket.
+      if (('leaseId' in data || 'leaseEpoch' in data) && !desktopLease.authorize({
+        viewerId: socket.id, leaseId: data.leaseId, leaseEpoch: data.leaseEpoch,
+      })) return;
+      const result = desktopLease.beginRelease({
         viewerId: socket.id,
         reason: data.reason || 'released',
-      }));
+      });
       if (result.transition) {
         dispatchLeaseEffect(result, 'released', {
           viewerId: socket.id,
@@ -2017,7 +2078,8 @@ function setupSignaling(io, options = {}) {
         const authorized = validation.ok && authorizeViewer(socket, data, { legacy: false });
         if (!validation.ok || !authorized) {
           const reason = validation.ok ? 'unauthorized' : validation.code;
-          logger.warn?.(`[INPUT] rejected viewer=${socket.id} ${reason}`);
+          if (validation.ok) rejectValidatedReset(socket, data, 'unauthorized');
+          logger.warn?.(`[INPUT] rejected ${reason}`);
           emitInputEvent('signal_input_rejected', socket, data, { status: 'rejected', reason });
           return;
         }
@@ -2031,7 +2093,8 @@ function setupSignaling(io, options = {}) {
         ? currentViewerConnectionAttempt(socket.id) : null;
       if (data?.schemaVersion === 2 && data.connectionAttemptId !== undefined
           && data.connectionAttemptId !== currentAttempt) {
-        logger.warn?.(`[INPUT] rejected viewer=${socket.id} wrong-attempt`);
+        rejectValidatedReset(socket, data, 'wrong-attempt');
+        logger.warn?.('[INPUT] rejected wrong-attempt');
         emitInputEvent('signal_input_rejected', socket, data,
           { status: 'rejected', reason: 'wrong-attempt' });
         return;

@@ -111,6 +111,25 @@ test('durable summaries retain connection recovery reasons after raw eviction', 
   assert.deepEqual(rows.map(row => row.reason).sort(), ['negotiation-timeout', 'signal-connect-error']);
 });
 
+test('recent reset metadata and recovery flags survive eviction without raw fields or arbitrary strings', t => {
+  const f = fixture(t, { maxPerViewer: 1 });
+  const event = { stage: 'ack', action: 'reset', inputType: 'keyboard',
+    receivingTransport: 'socket', status: 'applied', accepted: false, decision: 'old-attempt',
+    cycleOwned: false, wireAccepted: true, inputId: 'PRIVATE_CANARY', leaseId: 'PRIVATE_CANARY' };
+  f.write('reset', 'fixture-viewer', { reason: 'dc-closed',
+    inputTrace: { events: [event, event, event, event, { ...event, decision: 'PRIVATE_CANARY', cycleOwned: 'PRIVATE_CANARY' }] },
+    inputState: { recovery: { contextRecoveryRequired: true, pendingWithoutLease: false, state: 'PRIVATE_CANARY' } } });
+  f.tick(); f.write('newest');
+  const row = f.store.listSummary({ from: 0, to: Infinity }).records.find(r => !r.rawAvailable);
+  assert.equal(row.reason, 'dc-closed');
+  assert.equal(row.resetTrace.length, 4);
+  assert.equal(row.resetTrace[0].decision, 'old-attempt');
+  assert.equal(row.resetTrace[0].cycleOwned, false);
+  assert.equal(row.resetTrace[0].receivingTransport, 'socket');
+  assert.deepEqual(row.recovery, { contextRecoveryRequired: true, pendingWithoutLease: false });
+  assert.doesNotMatch(JSON.stringify(row), /PRIVATE_CANARY/);
+});
+
 test('summary console counters preserve unknown and reject malformed counter metadata', t => {
   const f=fixture(t);
   f.write('historical','viewer-old',{logCount:0,logs:[],inputTrace:{events:[{stage:'ack'}]}});

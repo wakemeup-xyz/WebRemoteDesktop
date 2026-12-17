@@ -41,6 +41,10 @@ function renderKeyboardUi(node, fields = {}, attributes = {}) {
 const MOBILE_SURFACE_ACK_TIMEOUT_MS = 3000;
 const MOBILE_VIEWPORT_UNSUPPORTED_HINT = '可用空间不足，请收起系统键盘或旋转设备';
 const INPUT_RECOVERY_TIMEOUT_MS = 3000;
+// Wheel deltas can be combined before submission. Limit wheel admission to
+// half the shared ledger so keys and safety releases still have headroom.
+const WHEEL_PENDING_LIMIT = 16;
+const WHEEL_PENDING_BYTE_LIMIT = 131072 - 8192;
 const RECOVERY_RESET_REJECTION_STATUSES = new Set([
   'stale-lease', 'invalid-input', 'unsupported-code', 'execution-failed',
 ]);
@@ -76,6 +80,7 @@ const INPUT_DIAGNOSTIC_REASONS = new Set([
   'keyboard-reset', 'recovery-timeout', 'lease-rebind', 'connection-attempt-changed',
   'datachannel-open', 'datachannel-close', 'datachannel-error', 'manual-pause',
   'page-hidden', 'resume', 'retry', 'blocked', 'revoked', 'ready', 'surface-ack-timeout',
+  'lease-expired', 'unauthorized', 'wrong-attempt', 'dc-closed', 'input-capacity', 'input-recovery-capacity',
 ]);
 
 function safeDiagnosticInteger(value, maximum = 0x7fffffff) {
@@ -155,6 +160,7 @@ const Input = {
   // lease is currently installed. This marker is owned by Input. It never
   // owns an ACK and never sends a reset without an active lease.
   _transportContextRecoveryPending: null,
+  _preserveRecoveryDraft: false,
   _recoveryTimer: null,
   _recoveryAutoIdentity: null,
   _recoveryFailureCaptureCycle: null,
@@ -245,11 +251,16 @@ const Input = {
     this._desktopWritePending.clear();
   },
 
+  _retireDesktopWrites() {
+    this._clearDesktopWriteTimer();
+    for (const write of this._desktopWritePending.values()) write.retired = true;
+  },
+
   _inputCapacityRejected(action = null) {
     // Recovery owns any release/reacquire. An unsent request never quarantines a DC.
     const lease = this.activeControlLease;
     this._onReliableAckTimeout({leaseId: lease?.leaseId, leaseEpoch: lease?.leaseEpoch,
-      connectionAttemptId: this._currentConnectionAttemptId(), action});
+      connectionAttemptId: this._currentConnectionAttemptId(), action, reason: 'input-capacity'});
   },
 
   initKeyboardController() {
@@ -267,6 +278,12 @@ const Input = {
       getDataChannel: () => typeof WebRTC !== 'undefined' ? WebRTC.inputChannel : null,
       getResetAckDataChannel: () => this._getResetAckDataChannel(),
       onReliableAckTimeout: (record) => this._onReliableAckTimeout(record),
+      onTransportReset: () => {
+        if (!this.activeControlLease || this._recoveryCycle?.state === 'waiting') return;
+        this._requireContextRecovery('transport-change');
+        this._maybeAutoRecover('transport-change');
+        this.updateKeyboardUI();
+      },
     });
     this.keyboardController = RemoteKeyboardController.create({
       transport: this.keyboardTransport,
@@ -320,20 +337,22 @@ const Input = {
     this.updateMobileTextInputState(this.mobileTextInputAdapter.getSnapshot());
   },
 
+  _requireContextRecovery(reason) {
+    this._discardQueuedWheels();
+    this._transportContextRecoveryPending = {
+      reason,
+      leaseEpoch: this.activeControlLease?.leaseEpoch ?? null,
+      attemptId: this._currentConnectionAttemptId(),
+    };
+  },
+
   setKeyboardDataChannelAvailable(available, options = {}) {
     this.initKeyboardController();
     if (!this.keyboardTransport) return;
     const unavailableReason = ['datachannel-unavailable', 'input-ack-timeout', 'dc-stuck',
       'input-surface-ack-timeout'].includes(options?.reason)
       ? options.reason : 'datachannel-unavailable';
-    if (!available) {
-      this._transportContextRecoveryPending = {
-        reason: unavailableReason,
-        leaseEpoch: Number.isInteger(this.activeControlLease?.leaseEpoch)
-          ? this.activeControlLease.leaseEpoch : null,
-        attemptId: this._currentConnectionAttemptId(),
-      };
-    }
+    if (!available) this._requireContextRecovery(unavailableReason);
     // A signaling outage temporarily parks the same lease. Defer transport
     // reset until the authenticated grant returns and Socket.IO can carry it.
     if (this._suspendedControlLease && !this.activeControlLease) return;
@@ -460,6 +479,29 @@ const Input = {
     } catch (_) { /* Observation cannot change an accepted delivery. */ }
   },
 
+  onControlLeaseExpired() {
+    if (!this.activeControlLease && !this._suspendedControlLease) return;
+    // The old controller is being retired. Preserve only the local editor,
+    // never a write, an ACK owner or a decision to replay pending text.
+    this._preserveRecoveryDraft = true;
+    this._requireContextRecovery('lease-expired');
+    this._invalidateRecoveryIdentity('lease-changed');
+    this.mobileTextInputAdapter?.invalidateContext?.('lease-changed');
+  },
+
+  cancelControlLeaseRecovery() {
+    if (!this._preserveRecoveryDraft) return;
+    this._preserveRecoveryDraft = false;
+    this._transportContextRecoveryPending = null;
+    this._signalingInputResumePending = false;
+    this._invalidateRecoveryIdentity('control-lost');
+    if (!this.activeControlLease && !this._suspendedControlLease) {
+      // A FREE snapshot already detached the editor from the previous lease.
+      this.clearMobileTextInputDock();
+      this.mobileTextInputAdapter?.reset('control-lost');
+    }
+  },
+
   suspendControlLease() {
     if (this._suspendedControlLease) return true;
     if (!this.activeControlLease) return false;
@@ -467,6 +509,13 @@ const Input = {
     // The server may reissue this exact lease during its reconnect grace window.
     this.setActive(false, { resetKeyboard: false, reason: 'signal-disconnect' });
     this.parkKeyboard('signal-disconnect');
+    // setActive(false) can issue a final safety release on the surviving DC.
+    // Its late ACK must not own a rebound lease, and its old deadline must
+    // not force a second release. Retain reservations until a confirmed
+    // replacement reset supersedes the entire suspended sequence prefix.
+    this._retireDesktopWrites();
+    this._preserveRecoveryDraft = true;
+    this._requireContextRecovery('signal-disconnect');
     this._invalidateRecoveryIdentity('signal-disconnect');
     this._recoveryAutoIdentity = null;
     this._suspendedControlLease = this.activeControlLease;
@@ -486,16 +535,22 @@ const Input = {
     const previousLease = this.activeControlLease || suspendedLease;
     const leaseChanged = previousLease?.leaseId !== nextLease?.leaseId
       || previousLease?.leaseEpoch !== nextLease?.leaseEpoch;
+    if (suspendedLease && !leaseChanged) {
+      this.keyboardTransport?.connectionScopeChanged?.({ rebind: true });
+    }
     this._suspendedControlLease = null;
     if (leaseChanged) {
       this._signalingInputResumePending = false;
-      if (!this._preserveRecoveryDraft || nextLease) this._invalidateRecoveryIdentity('lease-changed');
+      if (!this._preserveRecoveryDraft || nextLease || this._recoveryCycle.state !== 'failed') {
+        this._invalidateRecoveryIdentity('lease-changed');
+      }
       this._recoveryAutoIdentity = null;
       // Reacquisition retains a local uncertain draft but invalidates its
       // remote context. Ordinary lease changes discard the previous editor.
       this._mobileResetPending = false;
       this._mobileResetAckInFlight = false;
       if (this._preserveRecoveryDraft) {
+        if (!this._transportContextRecoveryPending) this._requireContextRecovery('lease-changed');
         this.mobileTextInputAdapter?.invalidateContext?.('lease-changed');
       } else {
         this.clearMobileTextInputDock();
@@ -507,7 +562,7 @@ const Input = {
       this._clearDesktopWriteTimer();
       this._reliableAckRecoveryPending = false;
       this._desktopWriteRecovery = null;
-      this._invalidatePointerLifecycle();
+      this._discardQueuedWheels();
       this._pendingMouseMove = null;
       if (nextLease) {
         this._pendingMouseReset = false;
@@ -564,11 +619,10 @@ const Input = {
     if (!options.deferTrace) {
       try { metadata = this.peekInputAckMetadata(ack, source); } catch (_) {}
     }
-    if (metadata && source?.transport) metadata.receivingTransport = source.transport;
     if (source && !this.keyboardTransport?.ownsAckSource?.(ack, source)) {
       const result = { status: 'stale' };
-      if (!options.deferTrace) this._recordInputAck('keyboard', ack, result,
-        metadata ? { ...metadata, decision: 'source-mismatch' } : { decision: 'source-mismatch' });
+      this._noteAckSourceMismatch('keyboard', ack, options.deferTrace ? options.traceMetadata : metadata);
+      if (!options.deferTrace) this._recordInputAck('keyboard', ack, result, metadata);
       return result;
     }
     let result;
@@ -587,13 +641,14 @@ const Input = {
   },
 
   _acceptKeyboardAck(ack) {
-    if (!this.keyboardTransport) return { status: 'stale' };
+    if (!this.keyboardTransport || this._suspendedControlLease) return { status: 'stale' };
     const ownedResetPending = this._mobileResetPending;
     const pendingReset = this.keyboardTransport.getPendingReset?.();
     const currentAttempt = this._currentConnectionAttemptId();
-    // ACKs do not carry a WebRTC attempt in the v2 keyboard envelope. The
-    // transport records the attempt at send time, so reject an old barrier
-    // before it can clear the current lease's reset state.
+    // Older Hosts omit the attempt. Always check the send-time owner and
+    // reject an explicit mismatched attempt before changing either ledger.
+    if (Object.prototype.hasOwnProperty.call(ack || {}, 'connectionAttemptId')
+      && ack.connectionAttemptId !== currentAttempt) return { status: 'stale' };
     if (pendingReset && (pendingReset.connectionAttemptId !== currentAttempt
       || !this._recordSocketIsCurrent(pendingReset))) {
       return { status: 'stale' };
@@ -638,6 +693,7 @@ const Input = {
       }
     }
     this.modifierMask = Number.isInteger(ack?.modifierMask) ? ack.modifierMask : this.modifierMask;
+    if (result.status === 'applied' || result.status === 'duplicate') this._schedulePendingWheel();
     this.mobileTextInputAdapter?.refreshDeliveryState();
     this.updateKeyboardUI();
     return result;
@@ -812,6 +868,7 @@ const Input = {
       'focusKind', 'visibility', 'state', 'source', 'generation', 'gateAllowed',
       'surfaceState', 'recoveryState', 'pendingMouseReset', 'desktopWriteRecoveryState',
       'reliable', 'matchedReliablePending', 'late', 'ackTimeoutMs', 'unexpected',
+      'receivingTransport', 'decision', 'cycleOwned', 'wireAccepted',
     ]) {
       if (has(key)) safe[key] = meta[key];
     }
@@ -958,11 +1015,28 @@ const Input = {
       ? ids.map(id => this._desktopWritePending.get(id)).find(Boolean) : null;
     const keyboard = inputType === 'keyboard' || inputType === undefined
       ? this.keyboardTransport?.peekAckMetadata?.(ack) : null;
+    // Capture the barrier before either consumer can finish it, replace it on
+    // a sequence gap, or release the lease. Never call getPendingReset here:
+    // it can expire a barrier and change the very decision being observed.
+    const cycle = this._recoveryCycle;
+    const reset = inputType === 'keyboard' ? cycle?.keyboardReset : cycle?.mouseReset;
+    const cycleOwned = Boolean(cycle?.state === 'waiting' && this._sameRecoveryIdentity(cycle)
+      && this._isOwnedResetEnvelope(ack, reset, inputType, cycle.leaseEpoch));
+    const receivingTransport = source?.transport;
+    const attempt = mouse?.connectionAttemptId || keyboard?.connectionAttemptId;
+    let decision;
+    if (ack?.schemaVersion === 2 && (!ids.length || !Number.isSafeInteger(ack.leaseEpoch))) decision = 'invalid-shape';
+    else if (attempt && attempt !== this._currentConnectionAttemptId()) decision = 'old-attempt';
+    else if (ack?.leaseEpoch != null && ack.leaseEpoch !== this.activeControlLease?.leaseEpoch) decision = 'lease-mismatch';
+    else if (receivingTransport === 'socket' && source.socket !== this._currentInputSocket()) decision = 'old-socket';
+    else if (cycleOwned && ['applied', 'duplicate'].includes(ack.status) && ack.appliedSeq < reset.seq) decision = 'sequence-invalid';
+    const evidence = { receivingTransport, cycleOwned, decision };
     if (mouse || keyboard) return {
+      ...evidence,
       inputType: mouse ? this._traceInputType(mouse.type) : 'keyboard',
       action: mouse?.action || keyboard?.action || 'ack',
       reliable: true, matchedReliablePending: true,
-      connectionAttemptId: mouse?.connectionAttemptId || keyboard?.connectionAttemptId,
+      connectionAttemptId: attempt,
     };
     const identity = this._traceIdentity();
     this._pruneUnorderedTraceSends(identity);
@@ -974,10 +1048,18 @@ const Input = {
       && (!source || (source.transport === hint.transport && (source.transport === 'socket'
         ? hint.socket === source.socket && hint.socketId === (source.socket?.id || null)
         : hint.dataChannel === source.dataChannel)))) return {
-      inputType: 'pointer', action: hint.action, reliable: false, matchedReliablePending: false,
+      ...evidence, inputType: 'pointer', action: hint.action, reliable: false, matchedReliablePending: false,
       late: Date.now() - hint.sentAt >= 3000, connectionAttemptId: hint.connectionAttemptId,
     };
-    return { inputType: this._traceInputType(inputType), action: 'ack', matchedReliablePending: false };
+    return { ...evidence, inputType: this._traceInputType(inputType), action: 'ack', matchedReliablePending: false };
+  },
+
+  _noteAckSourceMismatch(consumer, ack, metadata) {
+    // WebRTC dispatches a keyboard ACK to the mouse consumer first. Only the
+    // matching consumer can classify a rejection, without changing its result.
+    if (!metadata?.matchedReliablePending || (consumer === 'keyboard') !== (metadata.inputType === 'keyboard')) return;
+    metadata.cycleOwned = false;
+    metadata.decision ||= ack?.resetAckMirrorVersion === 1 ? 'mirror-not-authorized' : 'source-mismatch';
   },
 
   recordObservedInputAck(ack, result, metadata) {
@@ -989,8 +1071,7 @@ const Input = {
     const inputIds = Array.isArray(ack?.inputIds)
       ? ack.inputIds : (ack?.inputId ? [ack.inputId] : []);
     const status = typeof ack?.status === 'string' ? ack.status : result?.status;
-    const accepted = typeof ack?.accepted === 'boolean'
-      ? ack.accepted : ['applied', 'duplicate'].includes(result?.status);
+    const accepted = ['applied', 'duplicate'].includes(result?.status);
     const identity = this._traceIdentity();
     const statusDecision = {
       'stale-lease': 'lease-mismatch',
@@ -999,13 +1080,8 @@ const Input = {
       'unsupported-code': 'unknown-pending',
       'reacquire-required': 'unknown-pending',
     }[status];
-    const decision = metadata?.decision
-      || (accepted ? (result?.status === 'duplicate' ? 'duplicate' : 'accepted')
-        : statusDecision || 'unknown-pending');
-    const recovery = this._recoveryCycle;
-    const reset = inputType === 'keyboard' ? recovery?.keyboardReset : recovery?.mouseReset;
-    const cycleOwned = Boolean(recovery?.state === 'waiting' && reset
-      && inputIds.includes(reset.inputId) && this._sameRecoveryIdentity(recovery));
+    const decision = accepted ? (result?.status === 'duplicate' ? 'duplicate' : 'accepted')
+      : metadata?.decision || statusDecision || 'unknown-pending';
     this._recordInputTrace('ack', {
       eventId: null,
       inputType: metadata?.inputType || (ack?.inputType === 'command'
@@ -1022,8 +1098,9 @@ const Input = {
       connectionAttemptId: ack?.connectionAttemptId || metadata?.connectionAttemptId
         || identity.connectionAttemptId,
       receivingTransport: metadata?.receivingTransport,
+      wireAccepted: typeof ack?.accepted === 'boolean' ? ack.accepted : undefined,
       decision,
-      cycleOwned,
+      cycleOwned: metadata?.cycleOwned,
       incidentEligible: false,
     });
     inputIds.forEach(id => this._unorderedTraceSends.delete(id));
@@ -1194,9 +1271,11 @@ const Input = {
       && ack.leaseEpoch === leaseEpoch
       && reset.leaseEpoch === leaseEpoch
       && resetAttemptId === this._currentConnectionAttemptId()
+      && (!Object.prototype.hasOwnProperty.call(ack, 'connectionAttemptId')
+        || ack.connectionAttemptId === resetAttemptId)
       && this._recordSocketIsCurrent(reset)
       && Array.isArray(ack.inputIds)
-      && ack.inputIds.includes(reset.inputId)
+      && ack.inputIds.length === 1 && ack.inputIds[0] === reset.inputId
       && Number.isSafeInteger(ack.appliedSeq));
   },
 
@@ -1224,7 +1303,7 @@ const Input = {
   _captureMouseReset(inputId) {
     if (!inputId || !this.activeControlLease) return null;
     const record = this._desktopWritePending.get(inputId);
-    if (!record || record.type !== 'mouse' || record.action !== 'reset') return null;
+    if (!record || record.retired || record.type !== 'mouse' || record.action !== 'reset') return null;
     if (record.leaseId !== this.activeControlLease.leaseId
       || record.leaseEpoch !== this.activeControlLease.leaseEpoch) return null;
     if (record.connectionAttemptId !== this._currentConnectionAttemptId()
@@ -1263,13 +1342,18 @@ const Input = {
     this._pendingMouseReset = false;
     this._pendingMouseResetId = null;
     this._signalingInputResumePending = false;
+    // Touch frames can still arrive while the two barriers are outstanding.
+    this._discardQueuedWheels();
     this._touchAdapters.forEach((adapter) => adapter.rearm?.());
-    this._touchAdapters.forEach((adapter) => adapter.flushPending?.());
     this._mobileSurfaceState = 'settled';
     this._mobileSurfaceGesture = null;
     this._clearMobileSurfaceTimer();
     if (cycle.mouseReset?.inputId) {
       this._deleteDesktopPending(cycle.mouseReset.inputId);
+      for (const [inputId, write] of this._desktopWritePending) {
+        if (write.retired && write.leaseId === cycle.leaseId && write.leaseEpoch === cycle.leaseEpoch
+          && write.seq <= cycle.mouseReset.seq) this._deleteDesktopPending(inputId);
+      }
     }
     cycle.state = 'recovered';
     cycle.reason = null;
@@ -1296,6 +1380,7 @@ const Input = {
       inputType: 'control', action: 'recovery', state: 'recovered',
       reason: 'restore', generation: cycle.generation, source: cycle.source || 'recovery',
     });
+    if (typeof WebRTC !== 'undefined') WebRTC.onInputRecoveryConfirmed?.(cycle);
     this.updateKeyboardUI();
     return true;
   },
@@ -1345,8 +1430,16 @@ const Input = {
 
   requestInputRecovery({ source, reason = null } = {}) {
     if (source !== 'auto' && source !== 'user') return false;
-    if (!this.activeControlLease || !this._recoveryNeedsReset()) return false;
+    if (!this.activeControlLease) return false;
     const current = this._recoveryCycle;
+    if (this._recoveryControlReacquireRequired
+      || (current?.controlRejected && current.state === 'failed' && this._sameRecoveryIdentity(current))) {
+      // Signal refused this pair before Host execution. Retrying it on the
+      // same lease could re-adopt the refused keyboard barrier.
+      return source === 'user' && typeof WebRTC !== 'undefined'
+        && WebRTC.requestControlRecovery?.(current.generation, { userRetry: true }) === true;
+    }
+    if (!this._recoveryNeedsReset()) return false;
     if (current?.state === 'waiting') {
       // A user retry arriving after the transport seam already started the
       // owned cycle is idempotent. It must not emit a second pair of resets,
@@ -1363,6 +1456,7 @@ const Input = {
     // callback must not launch a second automatic cycle after timeout; an
     // explicit user retry remains allowed below.
     this._recoveryAutoIdentity = this._recoveryIdentityKey();
+    this._discardQueuedWheels();
 
     this._clearRecoveryTimer();
     const identity = this._recoveryIdentity();
@@ -1386,7 +1480,7 @@ const Input = {
     };
     this._recordInputTrace('recovery', {
       inputType: 'control', action: 'recovery', state: 'waiting',
-      reason: source === 'auto' ? 'automatic-recovery' : 'user-recovery',
+      reason: reason === 'input-capacity' ? reason : this._recoveryCycle.reason,
       generation, source,
     });
 
@@ -1397,6 +1491,8 @@ const Input = {
       ? this._captureMouseReset(this._pendingMouseResetId) : null);
     const mouseId = existingMouse?.inputId
       || this.sendInput('mouse', 'reset', { reason: wireResetReason });
+    // Synchronous capacity rejection can already have released the lease.
+    if (this._recoveryCycle.state !== 'waiting' || this._recoveryCycle.generation !== generation) return false;
     this._recoveryCycle.mouseReset = existingMouse || this._captureMouseReset(mouseId);
     if (this._recoveryCycle.mouseReset) {
       this._pendingMouseReset = true;
@@ -1409,6 +1505,7 @@ const Input = {
     const existingKeyboard = current?.state === 'failed' ? null : this._captureKeyboardReset();
     const keyboardAccepted = Boolean(existingKeyboard
       || this.keyboardController?.reset?.(wireResetReason));
+    if (this._recoveryCycle.state !== 'waiting' || this._recoveryCycle.generation !== generation) return false;
     this._recoveryCycle.keyboardReset = existingKeyboard || (keyboardAccepted
       ? this._captureKeyboardReset() : null);
     this._mobileResetPending = Boolean(this._recoveryCycle.keyboardReset);
@@ -1438,7 +1535,8 @@ const Input = {
   },
 
   onConnectionAttemptChanged(attemptId = null) {
-    this._clearDesktopWriteTimer();
+    this._discardQueuedWheels();
+    this._retireDesktopWrites();
     const keyboardPending = this.keyboardTransport?.connectionScopeChanged?.();
     if (keyboardPending || this._desktopWritePending.size) this._reliableAckRecoveryPending = true;
     const currentAttempt = attemptId || null;
@@ -1504,12 +1602,12 @@ const Input = {
 
   _scheduleDesktopWriteDeadline() {
     this._clearDesktopWriteTimer();
-    const record = this._desktopWritePending.values().next().value;
+    const record = [...this._desktopWritePending.values()].find(write => !write.retired);
     if (!record || record.timedOut) return;
     this._desktopWriteTimer = setTimeout(() => {
       this._desktopWriteTimer = null;
       const lease = this.activeControlLease || this._suspendedControlLease;
-      if (this._desktopWritePending.get(record.inputId) !== record
+      if (record.retired || this._desktopWritePending.get(record.inputId) !== record
         || record.leaseId !== lease?.leaseId || record.leaseEpoch !== lease?.leaseEpoch
         || record.connectionAttemptId !== this._currentConnectionAttemptId()) return;
       record.timedOut = true;
@@ -1523,11 +1621,12 @@ const Input = {
     if (record.leaseId !== lease?.leaseId || record.leaseEpoch !== lease?.leaseEpoch
       || record.connectionAttemptId !== this._currentConnectionAttemptId()) return;
     this._reliableAckRecoveryPending = true;
+    const capacity = record.reason === 'input-capacity';
     if (record.reset || record.action === 'reset') {
-      this._desktopWriteRecovery = { state: 'reacquire-required', status: 'ack-timeout' };
+      this._desktopWriteRecovery = { state: 'reacquire-required', status: capacity ? 'input-capacity' : 'ack-timeout' };
       if (this._recoveryFailureCaptureCycle === this._recoveryCycle
         && this._sameRecoveryIdentity(this._recoveryFailureCaptureCycle)) return;
-      if (!this._markRecoveryFailure('recovery-timeout') && this.activeControlLease
+      if (!this._markRecoveryFailure(capacity ? 'input-capacity' : 'recovery-timeout') && this.activeControlLease
         && typeof WebRTC !== 'undefined') WebRTC.requestControlRecovery?.(this._recoveryCycle.generation);
       return;
     }
@@ -1536,7 +1635,7 @@ const Input = {
       WebRTC.quarantineReliableInputChannel?.('input-ack-timeout', record.dataChannel);
     }
     if (this._mobileSurfaceState === 'pending') this._markMobileSurfaceUncertain('surface-ack-timeout');
-    this._maybeAutoRecover('input-ack-timeout');
+    this._maybeAutoRecover(capacity ? 'input-capacity' : 'input-ack-timeout');
   },
 
   _markMobileSurfaceUncertain(_reason) {
@@ -1779,7 +1878,7 @@ const Input = {
       : new Set(Array.isArray(protectedInputIds) ? protectedInputIds : []);
     const records = inputIds
       .map((inputId) => this._desktopWritePending.get(inputId))
-      .filter((record) => record && record.leaseId === this.activeControlLease?.leaseId
+      .filter((record) => record && !record.retired && record.leaseId === this.activeControlLease?.leaseId
         && record.leaseEpoch === this.activeControlLease?.leaseEpoch
         && record.connectionAttemptId === this._currentConnectionAttemptId()
         && (record.transport !== 'socket' || this._recordSocketIsCurrent(record)));
@@ -1792,7 +1891,8 @@ const Input = {
 
     const status = ack?.status;
     if (status === 'resync-required') {
-      this._inputCapacityRejected(records[0].action);
+      this._onReliableAckTimeout({ leaseId: records[0].leaseId, leaseEpoch: records[0].leaseEpoch,
+        connectionAttemptId: records[0].connectionAttemptId, action: records[0].action });
       return {status: 'resync-required'};
     }
     if (status === 'applied' || status === 'duplicate') {
@@ -1802,7 +1902,7 @@ const Input = {
       const appliedSeq = Number.isSafeInteger(ack?.appliedSeq) ? ack.appliedSeq : null;
       if (appliedSeq !== null) {
         this._desktopWritePending.forEach((record, inputId) => {
-          if (record.seq <= appliedSeq && !protectedIds.has(inputId)
+          if (!record.retired && record.seq <= appliedSeq && !protectedIds.has(inputId)
             && record.connectionAttemptId === this._currentConnectionAttemptId()
             && (record.transport !== 'socket' || this._recordSocketIsCurrent(record))) {
             this._deleteDesktopPending(inputId);
@@ -1810,6 +1910,7 @@ const Input = {
         });
       }
       this._scheduleDesktopWriteDeadline();
+      this._schedulePendingWheel();
       return { status, ...(appliedSeq === null ? {} : { appliedSeq }) };
     }
 
@@ -1847,12 +1948,11 @@ const Input = {
     if (!options.deferTrace) {
       try { metadata = this.peekInputAckMetadata(ack, source); } catch (_) {}
     }
-    if (metadata && source?.transport) metadata.receivingTransport = source.transport;
     if (source) {
       const ids = ack?.inputIds || (ack?.inputId ? [ack.inputId] : []);
       const owned = ids.some(id => {
         const record = this._desktopWritePending.get(id);
-        return record && record.resetAckConsumed !== true
+        return record && !record.retired && record.resetAckConsumed !== true
           && record.connectionAttemptId === this._currentConnectionAttemptId()
           && (source.transport === 'socket'
             ? record.transport === 'socket' && record.socket === source.socket
@@ -1862,8 +1962,8 @@ const Input = {
       });
       if (!owned) {
         const result = { status: 'stale' };
-        if (!options.deferTrace) this._recordInputAck('mouse', ack, result,
-          metadata ? { ...metadata, decision: 'source-mismatch' } : { decision: 'source-mismatch' });
+        this._noteAckSourceMismatch('mouse', ack, options.deferTrace ? options.traceMetadata : metadata);
+        if (!options.deferTrace) this._recordInputAck('mouse', ack, result, metadata);
         return result;
       }
     }
@@ -1902,6 +2002,18 @@ const Input = {
     const hasInputType = Boolean(ack && Object.prototype.hasOwnProperty.call(ack, 'inputType'));
     const inputType = ack?.inputType;
     if (hasInputType && inputType !== 'mouse' && inputType !== 'command') return { status: 'stale' };
+    if (Object.prototype.hasOwnProperty.call(ack || {}, 'connectionAttemptId')
+      && ack.connectionAttemptId !== this._currentConnectionAttemptId()) return { status: 'stale' };
+    // This Viewer submits each reset with exactly one ID. Host echoes the
+    // submitted IDs and the committed prefix, never a future local sequence.
+    // Validate before cumulative ACK handling can prune unrelated writes.
+    const resetRecord = inputIds.map(id => this._desktopWritePending.get(id))
+      .find(record => record?.action === 'reset' && record.type === 'mouse');
+    if (resetRecord && (inputIds.length !== 1 || (hasInputType && inputType !== 'mouse')
+      || (['applied', 'duplicate'].includes(ack?.status) && (!Number.isSafeInteger(ack.appliedSeq)
+        || ack.appliedSeq < resetRecord.seq || ack.appliedSeq > this._desktopWriteSequence)))) {
+      return { status: 'stale' };
+    }
     // The fallback below is intentionally allowed to clear a non-recovery
     // mouse reset only when its actual pending record still belongs to the
     // current lease and connection attempt. A late ACK from an old attempt
@@ -1909,7 +2021,7 @@ const Input = {
     // same input ID.
     if (this._pendingMouseReset && inputIds.includes(this._pendingMouseResetId)) {
       const pendingReset = this._desktopWritePending.get(this._pendingMouseResetId);
-      if (pendingReset && (pendingReset.type !== 'mouse' || pendingReset.action !== 'reset'
+      if (pendingReset && (pendingReset.retired || pendingReset.type !== 'mouse' || pendingReset.action !== 'reset'
         || pendingReset.leaseId !== this.activeControlLease?.leaseId
         || pendingReset.leaseEpoch !== this.activeControlLease?.leaseEpoch
         || pendingReset.connectionAttemptId !== this._currentConnectionAttemptId()
@@ -2171,6 +2283,9 @@ const Input = {
     if (mobile?.composing) add('draft-composing');
     if (mobile?.hasPending) add('draft-pending');
     if (mobile?.deliveryUncertain) add('draft-uncertain');
+    if (this.activeControlLease && this._transportContextRecoveryPending && cycle.state !== 'failed') {
+      add('recovery-waiting');
+    }
     if (cycle.state === 'waiting') add('recovery-waiting');
     if (cycle.state === 'failed') add('recovery-failed');
 
@@ -2294,9 +2409,12 @@ const Input = {
       || Boolean(attemptId)
       || Boolean(this.activeControlLease)
       || Boolean(mobile.hasPending || mobile.composing || mobile.deliveryUncertain);
-    const hasActiveControl = Boolean(webRtc?.hasActiveControl?.() || this.activeControlLease);
+    const hasActiveControl = Boolean(this.activeControlLease);
     const controlState = String(webRtc?.controlState?.state || '').toUpperCase();
     const controlTransitioning = controlState === 'GRANTING' || controlState === 'REVOKING';
+    const controllerId = webRtc?.controlState?.controllerViewerId;
+    const otherController = controlState === 'ACTIVE' && !webRtc?.controlState?.controller
+      && Boolean(controllerId && controllerId !== webRtc?.socket?.id);
     const reacquireRequired = this._recoveryControlReacquireRequired === true;
     const recoveryContext = hasSessionContext && (waiting || failed);
     const contextRecoveryPending = Boolean(this._transportContextRecoveryPending);
@@ -2306,6 +2424,7 @@ const Input = {
     const show = recoveryContext || (contextRecoveryPending && hasSessionContext)
       || retainedDraftContext || leaseRecoveryContext;
     const failedReasonMessages = {
+      'input-capacity': '等待确认的输入过多，复位尚未发送。请点击“重试恢复”。',
       'mouse-reset-send-failed': '鼠标状态复位发送失败，请点击“重试恢复”，或释放后重新获取控制。',
       'keyboard-reset-send-failed': '键盘状态复位发送失败，请点击“重试恢复”，或释放后重新获取控制。',
       'mouse-reset-retry-failed': '鼠标状态复位重试失败，请点击“重试恢复”，或释放后重新获取控制。',
@@ -2319,22 +2438,38 @@ const Input = {
       'keyboard-reset-ack-unsupported-code': '键盘复位包含不支持的按键，请释放后重新获取控制。',
       'keyboard-reset-ack-execution-failed': '键盘复位执行失败，请点击“重试恢复”，或释放后重新获取控制。',
     };
-    const automaticReacquire = Boolean(webRtc?._currentControlAcquireIntent?.()?.waiting);
-    const message = reacquireRequired && !hasActiveControl
-      ? (automaticReacquire
-        ? '正在等待输入状态复位，确认后自动请求控制。本地草稿已保留。'
-        : controlTransitioning
-        ? '正在请求控制，请稍候…'
-        : '控制已释放，请点击“请求控制”恢复输入。旧输入不会自动重发。')
+    const intent = webRtc?._currentControlAcquireIntent?.();
+    const expired = webRtc?.controlState?.reason === 'lease-expired'
+      || this._transportContextRecoveryPending?.reason === 'lease-expired'
+      || Number.isSafeInteger(intent?.expiredEpoch);
+    const offline = webRtc?.socket?.connected === false;
+    const controlMessage = () => {
+      if (webRtc?.manualDisconnect || webRtc?._superseded) return '当前连接已结束，请重新连接后再请求控制。';
+      if (offline) return '信令连接已中断，正在等待重新连接。';
+      if (webRtc?.controlState?.hostOnline === false) return '远程主机离线，正在等待主机上线。';
+      if (webRtc?.isControlResetBlocked?.()) return '远程主机尚未确认输入复位，暂时无法请求控制。';
+      if (controlState === 'GRANTING') return '正在请求控制，请稍候…';
+      if (otherController) return '其他页面正在控制桌面。';
+      if (intent?.waiting && intent.remaining > 0) {
+        return expired ? '控制权已过期，正在等待自动重新申请。' : '正在等待输入状态复位，确认后自动请求控制。';
+      }
+      if (controlTransitioning) return '正在等待远程主机确认输入复位。';
+      if (expired) return '控制权已过期，请点击“请求控制”恢复输入。';
+      return '控制已释放，请点击“请求控制”恢复输入。旧输入不会自动重发。';
+    };
+    const message = !hasActiveControl && show
+      ? controlMessage() + (draftBlocked ? '本地草稿已保留，请核对。' : '')
+      : reacquireRequired && hasActiveControl
+      ? '当前控制无法继续复位，请点击“重试恢复”重新申请控制。'
       : waiting
       ? '正在安全复位输入，请稍候…'
-      : contextRecoveryPending && hasActiveControl
-        ? '输入传输已变化，等待当前控制上下文复位。'
       : failed
         ? failedReasonMessages[recovery.reason]
           || '输入恢复未确认，请点击“重试恢复”，或释放后重新获取控制。'
         : draftBlocked
           ? '本地草稿未自动发送，请打开草稿核对或放弃。'
+          : contextRecoveryPending && hasActiveControl
+            ? '输入传输已变化，等待当前控制上下文复位。'
           : surfaceBlocked
             ? '远程按键状态未确认，请重试恢复。'
             : contextBlocked
@@ -2348,18 +2483,22 @@ const Input = {
       renderKeyboardUi(noticeStatus || notice, {}, { 'aria-busy': String(waiting) });
     }
     if (retry) {
-      const retryableContext = contextRecoveryPending && hasActiveControl;
+      const retryableContext = hasActiveControl && !mobile.composing
+        && (reacquireRequired || contextRecoveryPending || (contextBlocked && !draftBlocked && !this._mobileResetPending));
       renderKeyboardUi(retry, { hidden: !hasActiveControl || !(waiting || failed || surfaceBlocked || retryableContext) });
       renderKeyboardUi(retry, { disabled: !hasActiveControl || waiting || (!failed && !surfaceBlocked && !retryableContext) });
     }
     if (control) {
-      const canOfferControl = show && !draftBlocked && !mobile.composing;
+      const canOfferControl = show && (!hasActiveControl || (!draftBlocked && !mobile.composing))
+        && !webRtc?.manualDisconnect && !webRtc?._superseded;
       renderKeyboardUi(control, { hidden: !canOfferControl });
       // Releasing the current lease is a safe escape hatch even while the
       // dual reset is waiting. Only an in-flight control transition disables
       // the button; retry itself remains non-repeatable during `waiting`.
-      renderKeyboardUi(control, { disabled: controlTransitioning });
-      renderKeyboardUi(control, { textContent: reacquireRequired && !hasActiveControl ? '请求控制' : '重新获取控制' });
+      renderKeyboardUi(control, { disabled: controlTransitioning
+        || (!hasActiveControl && (offline || webRtc?.controlState?.hostOnline === false)) });
+      renderKeyboardUi(control, { textContent: hasActiveControl ? '重新获取控制'
+        : otherController ? '请求接管' : '请求控制' });
       renderKeyboardUi(control, {}, { 'aria-label': control.textContent });
     }
     if (draft) {
@@ -2617,7 +2756,7 @@ const Input = {
     return this._sendInput(prepared.type, prepared.action, prepared.payload, prepared.inputId);
   },
 
-  _canSendInput(type, action, payload) {
+  _canSendInput(type, action, payload, acceptedGestureMove = null) {
     const lease = this.activeControlLease;
     if (!lease) return false;
     // Mouse/DOM keyboard path requires the media gate (isActive). Toolbar commands
@@ -2626,8 +2765,12 @@ const Input = {
     // Mouse up/reset are safety releases: they must still flow when the gate flips
     // mid-gesture, otherwise Host keeps a pressed button and every move becomes a drag.
     const isMouseSafetyRelease = type === 'mouse' && (action === 'up' || action === 'reset');
-    const isAcceptedGestureMove = type === 'mouse' && action === 'move'
-      && this._isAcceptedMobileSurfaceMove(payload);
+    const isAcceptedGestureMove = acceptedGestureMove ?? (type === 'mouse' && action === 'move'
+      && this._isAcceptedMobileSurfaceMove(payload));
+    // A toolbar command may ignore a media-only pause, but must not change
+    // remote state between the keyboard and pointer acknowledgements.
+    if (!isMouseSafetyRelease && ((type !== 'command' && this._transportContextRecoveryPending)
+      || this._recoveryCycle?.state === 'waiting' || this._recoveryCycle?.state === 'failed')) return false;
     if (!this._viewportInputSupported && !isMouseSafetyRelease && !isAcceptedGestureMove) return false;
     if (type !== 'command' && !isMouseSafetyRelease && !this.isActive) return false;
     return true;
@@ -2641,22 +2784,21 @@ const Input = {
       && this._isAcceptedMobileSurfaceMove(payload);
     const traceGateAlreadyRecorded = this._inputTraceContext?.inputType === traceInputType
       && this._inputTraceContext?.gateRecorded === true;
+    const canSend = this._canSendInput(type, action, payload, isAcceptedGestureMove);
     if (!traceGateAlreadyRecorded) {
       // Preserve the old no-lease fast path: collecting a rejection must not
       // initialize media state or otherwise alter the business gate.
       const effectiveGate = lease
         ? this.getEffectiveInputGate()
         : { allowed: false, blockedReasons: ['no-active-control'] };
-      const gateAllowed = lease && (type === 'command' || isMouseSafetyRelease || isAcceptedGestureMove
+      const gateAllowed = canSend && (type === 'command' || isMouseSafetyRelease || isAcceptedGestureMove
         ? true : effectiveGate.allowed === true);
       this._recordInputGate(traceInputType, action, {
         allowed: gateAllowed,
         blockedReasons: effectiveGate.blockedReasons,
       });
     }
-    if (!lease) return null;
-    if (!this._viewportInputSupported && !isMouseSafetyRelease && !isAcceptedGestureMove) return null;
-    if (type !== 'command' && !isMouseSafetyRelease && !this.isActive) return null;
+    if (!canSend) return null;
     const connectionAttemptId = this._currentConnectionAttemptId();
     // Keep the v2 desktop-write envelope bounded: lease + current attempt +
     // type/action/payload + inputIds. The attempt is the authoritative media
@@ -2961,6 +3103,11 @@ const Input = {
     this._wheelTimer = null;
   },
 
+  _discardQueuedWheels() {
+    this._invalidatePointerLifecycle();
+    this._touchAdapters.forEach(adapter => adapter.discardPendingWheel?.());
+  },
+
   releasePointer(reason = 'pointer-release') {
     this._invalidatePointerLifecycle();
     const wasPendingReset = this._pendingMouseReset;
@@ -3001,6 +3148,7 @@ const Input = {
         return point;
       },
       sendMouse: (action, payload) => {
+        if (action === 'wheel') return this.queueWheel(payload, { framed: true });
         const id = action === 'up'
           ? this._sendMobileSurfaceUp(payload)
           : action === 'reset'
@@ -3156,7 +3304,8 @@ const Input = {
     }, { passive: false });
   },
 
-  queueWheel(payload) {
+  queueWheel(payload, { framed = false } = {}) {
+    if (!this._canSendInput('mouse', 'wheel', payload)) return;
     if (!this._pendingWheel) {
       this._pendingWheel = {
         relX: payload.relX,
@@ -3176,16 +3325,28 @@ const Input = {
       this._inputCapacityRejected();
       return;
     }
-    if (this._wheelScheduled) return;
+    return this._schedulePendingWheel(framed);
+  },
+
+  _wheelCapacityAvailable() {
+    const budget = this._getInputBudget().snapshot();
+    return budget.pendingCount < WHEEL_PENDING_LIMIT && budget.pendingBytes < WHEEL_PENDING_BYTE_LIMIT;
+  },
+
+  _schedulePendingWheel(framed = false) {
+    // One unnumbered slot waits for either ledger's next ACK. Never resubmit
+    // a delta after handing it to sendInput, even if delivery is uncertain.
+    if (!this._pendingWheel || this._wheelScheduled || !this._wheelCapacityAvailable()) return;
     this._wheelScheduled = true;
     const wheelGeneration = this._pointerLifecycleGeneration;
     const flush = () => {
       if (wheelGeneration !== this._pointerLifecycleGeneration) return;
-      const now = Date.now();
+      const now = performance.now();
       const remaining = this._wheelLastFlushAt == null ? 0 : 16 - (now - this._wheelLastFlushAt);
       if (remaining > 0) { this._wheelTimer = setTimeout(flush, remaining); return; }
       this._wheelTimer = null;
       this._wheelScheduled = false;
+      if (!this._wheelCapacityAvailable()) return;
       const wheel = this._pendingWheel;
       this._pendingWheel = null;
       if (!wheel || !this.isActive || this._pendingMouseReset) {
@@ -3193,9 +3354,10 @@ const Input = {
         return;
       }
       if (wheel.deltaX === 0 && wheel.deltaY === 0) return;
-      this._wheelLastFlushAt = Date.now();
-      this.sendInput('mouse', 'wheel', wheel);
+      this._wheelLastFlushAt = now;
+      return this.sendInput('mouse', 'wheel', wheel);
     };
+    if (framed) return flush(); // TouchInputAdapter already scheduled this frame.
     // rAF batches to the next frame; an extra microtask keeps same-tick callers
     // (and test doubles that invoke rAF synchronously) able to merge first.
     requestAnimationFrame(() => {
@@ -3426,6 +3588,9 @@ const Input = {
         },
       });
       this.mobileTextInputAdapter.attach();
+      mobileInput.addEventListener('compositionend', () => {
+        if (this._transportContextRecoveryPending) this._maybeAutoRecover('compositionend');
+      });
       this._syncMobileTextTransport();
     }
     if (!this._mobileTextInputUiBound) {

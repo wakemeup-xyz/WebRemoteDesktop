@@ -581,7 +581,9 @@ find /tmp/wrd-diag -maxdepth 1 -type f -name '*.json' -print 2>/dev/null | tail 
 
 ### 信令短断线与上下文连续性（2026-10-04）
 
-Viewer 对 Relay、STUN/直连和 Tunnel 都启用 signaling recovery。短暂断线先等待 Socket.IO 自动恢复，页面从后台、休眠或网络切换回来时会复用现有 socket；媒体仍健康时保留现有 PeerConnection，并把 UI 和输入 gate 回切到可用状态，只有媒体不健康才刷新 offer。Signal 对同一页面会话保留 8 秒 grace，用于迁移 Socket.IO 重连产生的新 socket id、控制租约和媒体 attempt；手动断开和 viewer 被 supersede 不会触发自动恢复。
+Viewer 对 Relay、STUN/直连和 Tunnel 都启用 signaling recovery。短暂断线先等待 Socket.IO 自动恢复，页面从后台、休眠或网络切换回来时会复用现有 socket；媒体仍健康时保留现有 PeerConnection，并把 UI 和输入 gate 回切到可用状态，只有媒体不健康才刷新 offer。Signal 默认保留 30 秒断线重绑窗口，用于同一页面、同一授权代次的 Socket.IO 重连。新页面重新点击开始会新建授权，即使沿用了同标签页标识也必须重新获得租约。手动断开和被其他页面替代时取消自动恢复。
+
+信令仍在线但 12 秒未续租时，Signal 撤销旧控制并等 Host 确认。原控制页面在前台收到空闲状态后可以自动申请一次。排查时先核对 control_transition_failed_closed 的 reason、control_reset_completed、授权重试、当前画面与键鼠复位。input-capacity 表示本地准入失败，input-reset-rejected 表示 Signal 拒绝转发，recovery-timeout 表示恢复确认超时。signal_reset_ack_observed 的 forwarded 仅表示 Signal 已转发，Viewer 是否采纳以同一轮的 decision 和双确认状态为准。收到 reset-blocked 时保持停写。
 
 快速滚动产生的 wheel 事件只保留 Host 聚合诊断，不应在 `back-debug.log` 中逐条出现 `mouse_input action=wheel` 或 `Input timing: type=mouse action=wheel`。如果仍出现大量逐条 wheel 日志，说明运行的是旧 Host，按 `scripts/restart-host.sh` 重载；如果同时看到 `aioice TransactionTimeout` 和 critical `host_event_loop_lag`，先降低输入日志与系统 CPU 争用，再判断 TURN 稳定性。
 

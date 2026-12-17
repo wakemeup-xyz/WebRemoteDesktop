@@ -157,6 +157,40 @@ test('runtime, cache and oversized clipping retain signaling evidence alongside 
   assert.equal(fixture()({}).startup.signalingFailure, null);
 });
 
+test('durable recovery preserves local capacity failures separately from missing ACKs', () => {
+  const { compactRecoveryFlags } = require('./runtime-diagnostic');
+  for (const reason of ['input-capacity', 'recovery-timeout']) {
+    assert.deepEqual(compactRecoveryFlags({ reason, state: 'failed', leaseId: 'private' }),
+      { reason, state: 'failed' });
+  }
+  assert.deepEqual(compactRecoveryFlags({ reason: 'private' }), null);
+});
+
+test('replayed resets only persist allowed metadata and bound malformed heartbeat samples', () => {
+  const { runtimeDiagnosticForStorage } = require('./runtime-diagnostic');
+  const report = fixture()({ reason: 'PRIVATE_CANARY' });
+  report.trigger = 'PRIVATE_CANARY';
+  report.inputState = { recovery: { pendingWithoutLease: 'PRIVATE_CANARY', contextRecoveryRequired: true,
+    state: 'PRIVATE_CANARY', leaseId: 'PRIVATE_CANARY' } };
+  report.inputTrace = { events: [{ stage: 'ack', inputType: 'keyboard', action: 'reset', leaseEpoch: 7,
+    inputId: 'PRIVATE_CANARY', status: 'PRIVATE_CANARY', reason: 'PRIVATE_CANARY', decision: 'PRIVATE_CANARY',
+    cycleOwned: 1, receivingTransport: 'PRIVATE_CANARY', wireAccepted: 'PRIVATE_CANARY' }] };
+  report.traceSummary = { controlHeartbeat: { lastFailure: {
+    sendGapMs: -1, tickDelayMs: Infinity, timeoutDelayMs: 'PRIVATE_CANARY',
+    hiddenAtSend: 1, hiddenAtTimeout: 'PRIVATE_CANARY', sendTransport: 'PRIVATE_CANARY',
+    sendQueuedPackets: 1.25, sendBufferedBytes: Number.MAX_SAFE_INTEGER, timeoutBufferedBytes: -1,
+  } } };
+  const cached = runtimeDiagnosticForStorage(report);
+  assert.doesNotMatch(JSON.stringify(cached), /PRIVATE_CANARY/);
+  assert.equal(cached.reason, null);
+  assert.equal(cached.inputTrace.events[0].leaseEpoch, 7);
+  assert.equal(cached.inputTrace.events[0].cycleOwned, undefined);
+  assert.deepEqual(cached.inputState, { recovery: { contextRecoveryRequired: true } });
+  for (const key of Object.keys(report.traceSummary.controlHeartbeat.lastFailure)) {
+    assert.equal(cached.traceSummary.controlHeartbeat.lastFailure[key], null);
+  }
+});
+
 test('pending diagnostic storage preserves bounded log receipt state without log content', () => {
   const { runtimeDiagnosticForStorage } = require('./runtime-diagnostic');
   const report = fixture()({ reason: 'input-ack-timeout' });

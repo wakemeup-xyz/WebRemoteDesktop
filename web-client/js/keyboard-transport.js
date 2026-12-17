@@ -254,7 +254,8 @@
         frozen = true;
         cancelDeadline();
         notifyState();
-        onTimeout({leaseId, leaseEpoch, connectionAttemptId, reset: Boolean(isReset)});
+        onTimeout({leaseId, leaseEpoch, connectionAttemptId, reset: Boolean(isReset),
+          reason: 'input-capacity'});
         return null;
       }
       const record = {
@@ -353,7 +354,8 @@
         frozen = true;
         cancelDeadline();
         notifyState();
-        onTimeout(pending.values().next().value);
+        onTimeout({leaseId, leaseEpoch, connectionAttemptId: getConnectionAttemptId(),
+          reason: 'input-capacity'});
         return null;
       }
       const adapterName = chooseAdapter(false);
@@ -363,6 +365,9 @@
       if (!record) {
         if (capacityRejected) return null;
         markAdapterUnavailable(adapterName);
+        // The owner can now claim the newly installed barrier. State
+        // subscribers run earlier and must never start recovery recursively.
+        if (barrier || reacquireRequired) config.onTransportReset?.();
         return null;
       }
       if (isKeyDown(message) && identity) {
@@ -396,7 +401,13 @@
       }
       if (barrier) return barrier.inputId;
       if (reacquireRequired) return null;
-      return sendReset(reason || 'unspecified');
+      const inputId = sendReset(reason || 'unspecified');
+      // These resets can originate inside the controller, outside Input's
+      // lifecycle reset path. A healthy blur still uses its own single ACK.
+      if (['transport-change', 'batch-failed', 'keyboard-mode-change'].includes(reason)) {
+        config.onTransportReset?.();
+      }
+      return inputId;
     }
 
     function acceptAck(ack) {
@@ -410,7 +421,9 @@
         : (payload.inputId ? [payload.inputId] : null);
       // Ordinary cumulative ACKs remain supported. A reset always requires its
       // exact ID: an older cumulative prefix cannot own a new safety barrier.
-      if (barrier && (!ackInputIds || !ackInputIds.includes(barrier.inputId)
+      if (barrier && (ackInputIds?.length !== 1 || ackInputIds[0] !== barrier.inputId
+        || (Object.prototype.hasOwnProperty.call(payload, 'connectionAttemptId')
+          && payload.connectionAttemptId !== barrier.connectionAttemptId)
         || barrier.socket !== getSocket() || barrier.socketId !== (getSocket()?.id || null))) {
         return { status: 'stale' };
       }
@@ -425,7 +438,10 @@
           cancelDeadline();
           notifyState();
           onTimeout({leaseId, leaseEpoch, connectionAttemptId: record.connectionAttemptId, reset: record.reset});
-        } else if (!barrier) sendReset('transport-change');
+        } else if (!barrier) {
+          sendReset('transport-change');
+          config.onTransportReset?.();
+        }
         return { status: 'resync-required' };
       }
       if (['stale-lease', 'invalid-input', 'unsupported-code', 'execution-failed'].includes(payload.status)) {
@@ -445,7 +461,10 @@
       })) return { status: 'stale' };
       if (payload.appliedSeq < lastApplied) return { status: 'stale' };
       if (payload.appliedSeq > lastSent) {
-        if (!barrier) sendReset('transport-change');
+        if (!barrier) {
+          sendReset('transport-change');
+          config.onTransportReset?.();
+        }
         return { status: 'resync-required' };
       }
       if (barrier && payload.appliedSeq < barrier.seq) return { status: 'resync-required' };
@@ -488,11 +507,17 @@
       unavailable.delete(adapterName);
     }
 
-    function connectionScopeChanged() {
+    function connectionScopeChanged({ rebind = false } = {}) {
+      if (rebind) expireBarrier();
       cancelDeadline();
-      // Retain a failed barrier's latch. A live old reset can be replaced only
-      // by resetBarrier(), which allocates a fresh ID under the current scope.
       if (!pending.size && !barrier) return false;
+      // A resumed Socket.IO session can retain both socket ID and attempt.
+      // Invalidate those ACK owners explicitly, preserving sequence, budget
+      // and any failed barrier latch until a new reset or lease supersedes it.
+      if (rebind) {
+        invalidateBeforeReset();
+        barrier = null;
+      }
       frozen = true;
       notifyState();
       return true;

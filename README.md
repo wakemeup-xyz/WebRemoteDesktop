@@ -475,7 +475,9 @@ WebRemoteDesktop/
 5. 如果 Host 日志出现 `No usable monitor reported by MSS`，说明这次失败是 Host 屏幕枚举异常，不是公网入口异常；当前 Host 会优先用 `MSS`，若只拿到 `0x0` monitor 再回退到 `screeninfo`
 6. 2026-07-09 已验证：`https://link.stockhub.wiki` 下手动切到 `隧道中继` 可以真实出画，Viewer 状态会显示 `已连接 / 链路 tunnel / Tunnel relay stream`
 
-### 画面正常但鼠标/键盘失去控制（2026-10-16）
+### 画面正常但鼠标/键盘失去控制（2026-12-17）
+
+页面收到租约过期通知后会等待 Host 复位。原控制页面在前台、控制空闲时自动申请一次，不抢占其他页面。页面刷新时要重新授权，不能沿用内存已丢失的输入序列。看到“重试恢复”时可以手动恢复，未确认的本地草稿需自行核对。初次部署后刷新 Viewer 加载新版，参见[复查和验收记录](docs/superpowers/reports/2026-12-17-input-lease-recovery-execution.md)。
 
 不要仅凭 PeerConnection/DataChannel 的 `connected/open` 判断输入正常。可靠输入 ACK 超时后，Viewer 会隔离当前可靠 DataChannel，后续可靠输入使用 Socket.IO；鼠标和键盘复位优先经 Socket.IO，只有当前会话的双复位 ACK 确认后才开放输入。未确认的点击和文本不会自动重放。
 
