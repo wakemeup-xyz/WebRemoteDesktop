@@ -22,6 +22,7 @@
             aria-label="退出全屏">退出全屏</button>
     <span id="fullscreenExitStatus" class="fullscreen-exit-status" role="status" aria-live="polite" hidden></span>
   </div>
+  <div id="mobileFullscreenStatus" class="mobile-fullscreen-status" role="status" aria-live="polite"></div>
   <div id="inputRecoveryNotice" class="input-recovery-notice" aria-hidden="true" hidden>
     <div id="inputRecoveryNoticeStatus" class="input-recovery-status" role="status" aria-live="polite" aria-busy="false">
       <span id="inputRecoveryNoticeText"></span>
@@ -29,7 +30,7 @@
     <div class="input-recovery-actions" role="group" aria-label="输入恢复操作">
       <button id="inputRecoveryRetryBtn" class="control-btn" type="button" hidden>重试恢复</button>
       <button id="inputRecoveryControlBtn" class="control-btn" type="button" hidden
-              aria-label="重新获取远程控制">重新获取控制</button>
+              aria-label="请求控制">请求控制</button>
       <button id="inputRecoveryDraftBtn" class="control-btn" type="button" hidden>检查草稿</button>
     </div>
   </div>
@@ -38,7 +39,7 @@
       <button id="desktopTabBtn" class="view-tab-btn active" type="button" role="tab" aria-controls="desktopPanel" aria-selected="true">桌面</button>
       <button id="terminalTabBtn" class="view-tab-btn" type="button" data-core-control role="tab" aria-controls="terminalPanel" aria-selected="false">终端</button>
     </div>
-    <span id="connectionStatus" class="status idle">未开始</span>
+    <span id="connectionStatus" class="status idle" role="status" aria-live="polite">未开始</span>
     <div class="status-metrics" aria-label="链路指标">
       <span id="resolutionDisplay" class="status-metric" title="分辨率">-</span>
       <span id="fpsDisplay" class="status-metric" title="帧率">未开始</span>
@@ -46,7 +47,7 @@
       <span id="candidateDisplay" class="status-metric" title="候选链路">未开始</span>
     </div>
     <span id="keyInputDisplay" class="key-input-display" title="远程键盘状态">键盘：未激活</span>
-    <span id="controlStatus" class="control-status">只读</span>
+    <span id="controlStatus" class="control-status" role="status" aria-live="polite">未开始</span>
     <div class="status-actions">
       <span id="fullscreenStatus" class="fullscreen-status" role="status" aria-live="polite" hidden></span>
       <button id="toggleControlsBtn" class="control-btn secondary-control" type="button" data-core-control aria-label="隐藏控件">隐藏控件</button>
@@ -68,12 +69,17 @@
       <img id="relayImage" class="relay-image hidden" alt="Tunnel relay stream">
       <div id="loading" class="stream-placeholder">
         <div class="spinner"></div>
-        <p id="loadingText">点击开始连接，基础控制已就绪</p>
+        <p id="loadingText" role="status" aria-live="polite">点击开始连接，正在加载页面资源</p>
         <button id="startBtn" class="start-btn" type="button"
                 onclick="window.__WRD_SHELL__ && window.__WRD_SHELL__.acknowledgeStartClick()">
-          开始学习助手
+          连接桌面
         </button>
         <button id="coreRetryBtn" class="start-btn" type="button" hidden onclick="location.reload()">重新加载</button>
+        <div class="recovery-actions" role="group" aria-label="连接恢复操作">
+          <button id="recoveryRetryBtn" class="start-btn" type="button" hidden>重试连接</button>
+          <button id="recoveryCancelBtn" class="start-btn" type="button" hidden>取消</button>
+          <button id="recoveryNetworkBtn" class="start-btn" type="button" hidden>网络设置</button>
+        </div>
       </div>
     </div>
 
@@ -181,9 +187,9 @@
       <button id="terminalNewBtn" class="terminal-primary-btn hidden" type="button">新建</button>
       <button id="terminalTakeoverBtn" class="terminal-primary-btn hidden" type="button">接管控制</button>
       <button id="terminalDetachBtn" class="terminal-primary-btn hidden" type="button">离开观察</button>
-      <button id="terminalCloseBtn" class="terminal-primary-btn danger hidden" type="button">关闭会话</button>
+      <button id="terminalCloseBtn" class="terminal-primary-btn danger hidden" type="button">结束共享终端</button>
     </div>
-    <div class="terminal-pool-note">共享控制台：输入会进入共享 PTY，所有观察者可见；离开只会 detach，关闭会话才会销毁 shell。</div>
+    <div class="terminal-pool-note">所有连接者都能看到输入。离开只断开自己的连接，结束共享终端会终止所有人的会话。</div>
     <div class="terminal-transport-row" aria-label="终端传输">
       <label for="terminalTransportSelect">传输</label>
       <select id="terminalTransportSelect" class="terminal-transport-select">
@@ -215,6 +221,17 @@
       </div>
     </div>
   </section>
+  <div id="terminalCloseDialog" class="terminal-close-dialog" role="dialog" aria-modal="true" aria-labelledby="terminalCloseTitle" aria-describedby="terminalCloseDescription" hidden>
+    <div class="terminal-close-card">
+      <h2 id="terminalCloseTitle">结束共享终端？</h2>
+      <p id="terminalCloseDescription"></p>
+      <div class="terminal-close-actions">
+        <button id="terminalCloseConfirm" class="terminal-primary-btn danger" type="button">确认结束</button>
+        <button id="terminalCloseLeave" class="terminal-primary-btn" type="button">仅离开</button>
+        <button id="terminalCloseCancel" class="terminal-primary-btn" type="button">取消</button>
+      </div>
+    </div>
+  </div>
   
   <div id="resolutionModal" class="modal hidden" hidden role="dialog" aria-modal="true" aria-labelledby="resolutionModalTitle">
     <div class="modal-content">

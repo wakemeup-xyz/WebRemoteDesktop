@@ -4,8 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CodeHarness学习助手 - 登录</title>
+  <!-- WRD_BUILD_LOGIN_STYLES_START -->
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/login.css">
+  <!-- WRD_BUILD_LOGIN_STYLES_END -->
 </head>
 <body>
   <div class="login-container">
@@ -13,11 +15,13 @@
     <form id="loginForm">
       <div class="input-group">
         <label for="password">访问密码</label>
-        <input type="password" id="password" name="password" required
+        <input type="password" id="password" required
                autocomplete="current-password"
                placeholder="请输入访问密码">
       </div>
-      <button type="submit">连接</button>
+      <button type="submit" disabled>正在加载登录页…</button>
+      <a id="loginLoadRetry" href="./">加载缓慢？重新加载登录页</a>
+      <noscript>登录需要启用 JavaScript。请启用后重新加载。</noscript>
       <div id="error" class="error-message" role="alert" aria-live="polite"></div>
     </form>
   </div>

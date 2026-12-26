@@ -154,6 +154,9 @@ test('temporary login build delivers one local bundle with a working bounded for
   const manifest = await buildWebClient({ sourceDir, outDir });
   const html = fs.readFileSync(path.join(outDir, 'index.html'), 'utf8');
   assert.ok(manifest.assets.loginJs);
+  assert.doesNotMatch(html, /<link[^>]+rel="stylesheet"|WRD_BUILD_LOGIN_STYLES/);
+  assert.match(html, /<style>[\s\S]*--accent-primary:[\s\S]*\.login-container[\s\S]*<\/style>/);
+  assert.ok(html.includes(`<link rel="preload" href="/${manifest.assets.loginJs}" as="script"`));
   assert.equal((html.match(/<script[^>]+src=/g) || []).length, 1);
   assert.match(html, new RegExp(`<script src="/${manifest.assets.loginJs.replaceAll('.', '\\.')}" defer>`));
   assert.doesNotMatch(html, /<script>\s*const API_BASE|https?:\/\/|WRD_BUILD_LOGIN_SCRIPTS/);
@@ -163,7 +166,7 @@ test('temporary login build delivers one local bundle with a working bounded for
   const input = { value: 'fixture', setAttribute() {}, removeAttribute() {} };
   const error = {};
   const form = { querySelector: () => button, addEventListener(name, listener) { if (name === 'submit') submit = listener; } };
-  const elements = { loginForm: form, password: input, error };
+  const elements = { loginForm: form, password: input, error, loginLoadRetry: { hidden: false } };
   const tokens = [];
   let calls = 0;
   const context = {
@@ -181,6 +184,8 @@ test('temporary login build delivers one local bundle with a working bounded for
   };
   vm.runInNewContext(fs.readFileSync(path.join(outDir, manifest.assets.loginJs), 'utf8'), context);
   assert.equal(calls, 0, 'mount does not automatically submit a password');
+  assert.equal(elements.loginLoadRetry.hidden, true);
+  assert.equal(button.textContent, '登录');
   assert.equal(typeof submit, 'function');
   submit({ preventDefault() {} });
   assert.equal(button.disabled, true);

@@ -37,7 +37,7 @@ function writeHashed(assetDir, stem, extension, bytes) {
 function replaceBlock(html, start, end, replacement) {
   const pattern = new RegExp(`${start}[\\s\\S]*?${end}`);
   if (!pattern.test(html)) throw new Error(`missing build markers: ${start}`);
-  return html.replace(pattern, replacement);
+  return html.replace(pattern, () => replacement);
 }
 
 function uniqueAssetBytes(releases, readAsset) {
@@ -182,8 +182,18 @@ async function buildWebClient({ sourceDir, outDir, now = Date.now, retention = D
     }
 
     fs.writeFileSync(path.join(staging, 'viewer.html'), viewerHtml);
-    const loginHtml = replaceBlock(
+    // The unauthenticated page is small. Avoid two blocking stylesheet
+    // round trips and discover the versioned form controller in the head.
+    const loginCss = `${tokenCss}\n${fs.readFileSync(path.join(sourceDir, 'css/login.css'), 'utf8')}`;
+    if (/<\/style/i.test(loginCss)) throw new Error('unexpected style terminator in login CSS');
+    const loginTemplate = replaceBlock(
       fs.readFileSync(path.join(sourceDir, 'index.html'), 'utf8'),
+      '<!-- WRD_BUILD_LOGIN_STYLES_START -->',
+      '<!-- WRD_BUILD_LOGIN_STYLES_END -->',
+      `<link rel="preload" href="/${assets.loginJs}" as="script" fetchpriority="high">\n<style>${loginCss}</style>`,
+    );
+    const loginHtml = replaceBlock(
+      loginTemplate,
       '<!-- WRD_BUILD_LOGIN_SCRIPTS_START -->',
       '<!-- WRD_BUILD_LOGIN_SCRIPTS_END -->',
       `<script>window.__WRD_BUILD__=${JSON.stringify(buildInfo)}</script>\n<script src="/${assets.loginJs}" defer></script>`,

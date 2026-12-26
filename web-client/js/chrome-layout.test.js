@@ -422,6 +422,13 @@ test('capability matrix requires active control and terminal authorization', () 
   assert.equal(ChromeLayout.getCapabilities({ uiPhase: 'media-stalled', streamReady: true, activeControl: true, controlTransition: false }).canSendDesktopInput, true);
 });
 
+test('desktop input capability follows the effective input gate and can recover', () => {
+  const snapshot = { uiPhase: 'connected', streamReady: true, activeControl: true };
+  assert.equal(ChromeLayout.getCapabilities({ ...snapshot, desktopInputAllowed: false }).canSendDesktopInput, false);
+  assert.equal(ChromeLayout.getCapabilities({ ...snapshot, desktopInputAllowed: true }).canSendDesktopInput, true);
+  assert.equal(ChromeLayout.getCapabilities(snapshot).canSendDesktopInput, true);
+});
+
 test('Terminal activity closes desktop capabilities while keeping Terminal available', () => {
   const caps = ChromeLayout.getCapabilities({
     uiPhase: 'connected', streamReady: true, activeControl: true,
@@ -520,6 +527,16 @@ test('applyCapabilities keeps request control available only when media is ready
   ChromeLayout.applyCapabilities({ uiPhase: 'connected', streamReady: true, activeControl: true }, root);
   assert.equal(elements.get('requestControlBtn').hidden, true);
   assert.equal(elements.get('textInputBtn').disabled, false);
+});
+
+test('idle controls do not imply another controller and startup can queue during verification', () => {
+  const start = { disabled: false, hidden: false, classList: { toggle() {} } };
+  const request = { disabled: false, hidden: false, title: '当前已由其他观察者控制', classList: { toggle() {} } };
+  const root = { getElementById: id => ({ startBtn: start, requestControlBtn: request })[id] || null, querySelectorAll: () => [] };
+  ChromeLayout.applyCapabilities({ uiPhase: 'idle', authVerified: false }, root);
+  assert.equal(start.disabled, false);
+  assert.equal(request.hidden, true);
+  assert.equal(request.title, '');
 });
 
 test('applyCapabilities gates mobile virtual keys through the desktop input capability', () => {

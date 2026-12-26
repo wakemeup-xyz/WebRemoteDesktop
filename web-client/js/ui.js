@@ -15,6 +15,21 @@ const UI = {
     this.setupResolutionModal();
     this.setupMediaActivitySettings();
     this.setupControlButtons();
+    this.setupMobileFullscreenStatus();
+  },
+
+  setupMobileFullscreenStatus() {
+    const target = document.getElementById('mobileFullscreenStatus');
+    const connection = document.getElementById('connectionStatus');
+    const control = document.getElementById('controlStatus');
+    if (!target || !connection || !control) return;
+    const update = () => { target.textContent = `${connection.textContent} · ${control.textContent}`; };
+    update();
+    if (typeof MutationObserver !== 'undefined') {
+      const observer = new MutationObserver(update);
+      observer.observe(connection, { childList: true, characterData: true, subtree: true });
+      observer.observe(control, { childList: true, characterData: true, subtree: true });
+    }
   },
   
   setupResolutionModal() {

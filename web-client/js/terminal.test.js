@@ -125,6 +125,11 @@ function loadTerminal(overrides = {}) {
     'terminalNewBtn',
     'terminalDetachBtn',
     'terminalCloseBtn',
+    'terminalCloseDialog',
+    'terminalCloseDescription',
+    'terminalCloseConfirm',
+    'terminalCloseLeave',
+    'terminalCloseCancel',
     'terminalSessionTabs',
     'terminalStatus',
     'terminalSessionInfo',
@@ -307,6 +312,37 @@ globalThis.__buildTerminalTransportAdvice = buildTerminalTransportAdvice;`, cont
     tokenKey: context.__TERMINAL_ADMIN_TOKEN_KEY,
   };
 }
+
+test('shared terminal close requires a named confirmation and preserves target on switch', () => {
+  const { TerminalPanel, fakeSocket, emitted, elements } = loadTerminal();
+  TerminalPanel.cacheElements();
+  fakeSocket.connected = true;
+  TerminalPanel.socket = fakeSocket;
+  TerminalPanel.ensureSession({ sessionId: 'a', title: '工作', observerCount: 2 }, { activate: true });
+  TerminalPanel.attachedSessionIds.add('a');
+  TerminalPanel.requestCloseSession('a');
+  assert.match(elements.get('terminalCloseDescription').textContent, /工作/);
+  assert.match(elements.get('terminalCloseDescription').textContent, /2/);
+  assert.equal(emitted.filter(e => e.event === 'terminal:close_session').length, 0);
+  TerminalPanel.resolveCloseSession('cancel');
+  assert.equal(emitted.filter(e => e.event === 'terminal:close_session').length, 0);
+  TerminalPanel.requestCloseSession('a');
+  TerminalPanel.resolveCloseSession('leave');
+  assert.equal(emitted.filter(e => e.event === 'terminal:detach_session').length, 1);
+  TerminalPanel.requestCloseSession('a');
+  TerminalPanel.ensureSession({ sessionId: 'b' });
+  TerminalPanel.activateSession('b');
+  TerminalPanel.resolveCloseSession('confirm');
+  assert.equal(emitted.filter(e => e.event === 'terminal:close_session').length, 0);
+  TerminalPanel.activateSession('a');
+  TerminalPanel.requestCloseSession('a');
+  TerminalPanel.resolveCloseSession('confirm');
+  assert.equal(emitted.filter(e => e.event === 'terminal:close_session' && e.payload.sessionId === 'a').length, 1);
+  TerminalPanel.ensureSession({ sessionId: 'b', title: '测试' }, { activate: true });
+  TerminalPanel.attachedSessionIds.add('b');
+  TerminalPanel.requestCloseSession('b');
+  assert.match(elements.get('terminalCloseDescription').textContent, /人数无法确认/);
+});
 
 function loadUi(context) {
   const source = fs.readFileSync(path.join(__dirname, 'ui.js'), 'utf8');
@@ -3376,4 +3412,32 @@ test('TerminalPanel fits and emits terminal:resize once when processStatus becom
     data: 'again\r\n',
   });
   assert.equal(emitted.filter((entry) => entry.event === 'terminal:resize').length, before + 1);
+});
+
+test('terminal close confirmation cannot survive reconnect or reattach of the same session', () => {
+  const { TerminalPanel: panel, fakeSocket, emitted, socketHandlers, sessionStorageMap, tokenKey, elements } = loadTerminal();
+  sessionStorageMap.set(tokenKey, 'admin-token');
+  panel.cacheElements();
+  panel.ensureSession({ sessionId: 'same', status: 'attached' }, { activate: true });
+  panel.connectSocket();
+  fakeSocket.connected = true;
+  socketHandlers.get('connect')();
+  for (const change of ['disconnect', 'detached', 'closed', 'destroyed']) {
+    panel.ensureSession({ sessionId: 'same', status: 'attached' }, { activate: true });
+    panel.attachedSessionIds.add('same');
+    assert.equal(panel.requestCloseSession('same'), true);
+    if (change === 'disconnect') {
+      fakeSocket.connected = false;
+      socketHandlers.get('disconnect')();
+      fakeSocket.connected = true;
+      socketHandlers.get('connect')();
+    } else if (change === 'detached') panel.handleSessionDetached({ sessionId: 'same' });
+    else if (change === 'closed') panel.handleSessionClosed({ sessionId: 'same' });
+    else panel.destroySocket();
+    assert.equal(elements.get('terminalCloseDialog').hidden, true, change);
+    panel.ensureSession({ sessionId: 'same', status: 'attached' }, { activate: true });
+    panel.attachedSessionIds.add('same');
+    panel.resolveCloseSession('confirm');
+    assert.equal(emitted.some(e => e.event === 'terminal:close_session'), false, change);
+  }
 });

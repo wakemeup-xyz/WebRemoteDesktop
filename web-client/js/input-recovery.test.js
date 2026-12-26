@@ -320,6 +320,31 @@ function mirrorResetPacket(payload, overrides = {}) {
     ...(payload.type === 'keyboard' ? { pressedKeyCount: 0, modifierMask: 0 } : {}), ...overrides };
 }
 
+test('recovery blocks an untracked pointer up without numbering it', () => {
+  const h = resetAckMirrorFixture();
+  h.pointer('pointerdown');
+  h.pointer('pointerup');
+  assert.equal(h.inputs().length, 2);
+  h.resets.forEach(reset => h.ack(reset));
+  assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+});
+
+test('a later write gap preserves the exact in-flight reset ACK bound', () => {
+  const h = resetAckMirrorFixture();
+  const mouse = h.resets.find(p => p.type === 'mouse');
+  const keyboard = h.resets.find(p => p.type === 'keyboard');
+  const id = h.Input.sendInput('mouse', 'up', { relX: .5, relY: .5, button: 'left', buttons: 0 });
+  assert.ok(id);
+  const up = h.inputs().at(-1);
+  assert.equal(h.ack(up, { status: 'sequence-gap', appliedSeq: 0 }).status, 'sequence-gap');
+  assert.equal(h.ack(mouse, { appliedSeq: up.seq }).status, 'stale');
+  assert.equal(h.ack(mouse).status, 'applied');
+  assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+  h.ack(keyboard);
+  assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+  assert.equal(h.ack(mouse).status, 'stale');
+});
+
 test('real Input and WebRTC finish both Socket reset barriers from current DC mirrors once', () => {
   const h = resetAckMirrorFixture();
   const before = h.LatencyMonitor.snapshot();
@@ -685,7 +710,7 @@ test('unmatched, cancelled, hidden, local-focus, revoked, paused, and uncertain 
       name: 'unmatched mouse release',
       run(h) { h.pointer('pointerup'); },
       assertWrites(h) {
-        assert.equal(h.writes().filter((payload) => payload.type === 'mouse' && payload.action === 'up').length, 1);
+        assert.equal(h.writes().filter((payload) => payload.type === 'mouse' && payload.action === 'up').length, 0);
       },
     },
     {
@@ -699,7 +724,7 @@ test('unmatched, cancelled, hidden, local-focus, revoked, paused, and uncertain 
       },
       assertWrites(h) {
         assert.equal(h.writes().filter((payload) => payload.type === 'mouse' && payload.action === 'reset').length, 1);
-        assert.equal(h.writes().filter((payload) => payload.type === 'mouse' && payload.action === 'up').length, 1);
+        assert.equal(h.writes().filter((payload) => payload.type === 'mouse' && payload.action === 'up').length, 0);
       },
     },
     {
@@ -2353,6 +2378,22 @@ test('a retained draft is visible through the fixed recovery UI without auto-sen
   assert.equal(dock.hidden, false);
   assert.equal(mobile.value, 'local-draft');
   assert.equal(h.inputs().length, before);
+  const release = h.elements.get('inputRecoveryControlBtn');
+  assert.equal(release.hidden, false);
+  assert.equal(release.textContent, '释放当前控制');
+  release.dispatch('click');
+  assert.equal(h.sent.filter(({ event }) => event === 'control-release').length, 1);
+  assert.equal(mobile.value, 'local-draft');
+  h.WebRTC.handleControlState({ state: 'REVOKING', controller: false, reason: 'released' });
+  h.WebRTC.handleControlState({ state: 'FREE', controller: false, hostOnline: true });
+  assert.equal(h.sent.filter(e => e.event === 'control-acquire').length, 0);
+  release.dispatch('click');
+  assert.equal(h.sent.filter(e => e.event === 'control-acquire').length, 1);
+  h.WebRTC.pc = { connectionState: 'connected' };
+  h.WebRTC.handleControlGrant({ controller: true, leaseId: 'new-after-explicit-release', leaseEpoch: 8 });
+  assert.equal(mobile.value, 'local-draft');
+  assert.equal(h.Input.mobileTextInputAdapter.getSnapshot().deliveryUncertain, true);
+  assert.equal(h.inputs().some(p => p.action === 'text'), false);
 });
 
 test('failed recovery keeps manual request-control reachable without replaying reset', () => {
@@ -2376,7 +2417,7 @@ test('desktop recovery keeps an explicit release and request-control action reac
   h.Input._markMobileSurfaceUncertain('desktop-recovery-ui');
 
   assert.equal(controlButton.hidden, false);
-  assert.equal(controlButton.textContent, '重新获取控制');
+  assert.equal(controlButton.textContent, '释放当前控制');
   assert.equal(h.sent.filter(({ event }) => event === 'control-release').length, 0);
   assert.equal(h.sent.filter(({ event }) => event === 'control-acquire').length, 0);
 
@@ -2581,3 +2622,44 @@ for (const outcome of ['denied', 'selector-removed']) {
     assert.equal(h.sent.filter(({ event }) => event === 'control-acquire').length, 0);
   });
 }
+
+test('real Chrome toolbar waits for both reset acknowledgements in either order', () => {
+  for (const reverse of [true, false]) {
+    const h = resetAckMirrorFixture();
+    vm.runInContext(fs.readFileSync(path.join(__dirname, 'chrome-layout.js'), 'utf8'), h.context);
+    const status = h.document.getElementById('controlStatus');
+    const text = h.document.getElementById('textInputBtn');
+    const resets = reverse ? [...h.resets].reverse() : h.resets;
+    h.WebRTC.updateControlUI();
+    for (const reset of resets) {
+      assert.match(status.textContent, /复位中/);
+      assert.equal(text.disabled, true);
+      h.ack(reset);
+    }
+    assert.equal(status.textContent, '已控制');
+    assert.equal(text.disabled, false);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, true);
+  }
+});
+
+test('a live read-only picture retains control recovery until a grant, in either paint order', () => {
+  for (const alreadyReady of [false, true]) {
+    const h = loadRecoveryFixture(), w = h.WebRTC;
+    const lease = { ...w.controlState.lease };
+    w.pc = { connectionState: 'connected', _wrdControlLease: lease };
+    w.freezeControl('control-readonly', false);
+    if (!alreadyReady) w._mediaReadyConnectionAttemptId = null;
+    const loading = h.document.getElementById('loading');
+    const retry = h.document.getElementById('recoveryRetryBtn');
+    w.showRecoveryActions('control');
+    for (let i = 0; i < 3; i++) w.markMediaAttemptReady();
+    assert.equal(loading.classList.contains('hidden'), false);
+    assert.equal(loading.classList.contains('is-control-wait'), true);
+    assert.equal(retry.hidden, false);
+    assert.equal(h.Input.getEffectiveInputGate().allowed, false);
+    w.handleControlGrant({ controller: true, ...lease });
+    assert.equal(retry.hidden, true);
+    assert.equal(loading.classList.contains('hidden'), true);
+    assert.equal(loading.classList.contains('is-control-wait'), false);
+  }
+});

@@ -4,6 +4,28 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
+test('mobile fullscreen status follows connection and control state', () => {
+  const elements = {
+    mobileFullscreenStatus: { textContent: '' },
+    connectionStatus: { textContent: '连接中' },
+    controlStatus: { textContent: '只读' },
+  };
+  let changed;
+  const observed = [];
+  const context = {
+    document: { getElementById: id => elements[id], addEventListener() {} },
+    MutationObserver: class { constructor(callback) { changed = callback; } observe(node) { observed.push(node); } },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'ui.js'), 'utf8') + '\nthis.fixtureUI = UI;', context);
+  context.fixtureUI.setupMobileFullscreenStatus();
+  assert.equal(elements.mobileFullscreenStatus.textContent, '连接中 · 只读');
+  elements.connectionStatus.textContent = '已连接';
+  elements.controlStatus.textContent = '可操作';
+  changed();
+  assert.equal(elements.mobileFullscreenStatus.textContent, '已连接 · 可操作');
+  assert.equal(observed.length, 2);
+});
+
 function makeElement(id, onFocus = () => {}) {
   const listeners = new Map();
   const classes = new Set();

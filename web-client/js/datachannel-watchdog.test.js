@@ -15,6 +15,7 @@ function fixture() {
   Object.assign(rtc, { socket: { connected: true }, currentConnectionAttemptId: 'a', connectionAttemptSequence: 1,
     pc: { connectionState: 'new', iceConnectionState: 'new', signalingState: 'have-local-offer',
       createDataChannel: () => ({ readyState: 'connecting' }) }, noteDataChannelFault: r => faults.push(r), scheduleReconnect: r => faults.push(r) });
+  rtc.controlState = { state: 'ACTIVE', controller: true, hostOnline: true, lease: { leaseId: 'fixture-lease', leaseEpoch: 1 } };
   rtc.stopDcKeepalive = () => {}; rtc.startDcKeepalive = () => {}; rtc.rebindActiveKeyboardLease = () => {};
   const answerStart = source.indexOf("onCurrentSocket('answer', async (data) => {");
   const answerEnd = source.indexOf("\n    onCurrentSocket('ice-candidate'", answerStart);
@@ -171,4 +172,38 @@ test('failure report stays immutable while retirement, open and a new attempt ex
     assert.equal(rtc.getDataChannelWatchdogSnapshot().timedOut, false);
     assert.equal(JSON.stringify(report), saved);
   }
+});
+
+test('without control no negotiation watchdog starts, and revoked control cancels its prior timer', () => {
+  const f = fixture();
+  const stale = f.rtc._dataChannelWatchdog;
+  const wake = f.timers.get(stale.timer).fn;
+  f.rtc.clearRelayOrigin = () => {}; f.rtc.renderPortSearchStatus = () => {}; f.rtc.updateControlUI = () => {};
+  f.rtc.freezeControl('control-readonly', false);
+  f.rtc.controlState = { state: 'FREE', controller: false, hostOnline: true, lease: null };
+  f.rtc.inputChannel = null;
+  f.rtc.createInputChannel();
+  assert.equal(f.rtc._dataChannelWatchdog, null);
+  wake(); f.tick(40000);
+  assert.deepEqual(f.faults, []);
+});
+
+test('arming negotiation on a previously unleased channel preserves its real open callback', () => {
+  const f = fixture(), w = f.rtc;
+  w.cancelDataChannelWatchdog();
+  const active = w.controlState;
+  w.controlState = { state: 'FREE', hostOnline: true, controller: false, lease: null };
+  w.inputChannel = null;
+  w.createInputChannel();
+  const unleased = w.inputChannel;
+  f.tick(60000);
+  assert.equal(w._dataChannelWatchdog, null);
+  w.controlState = active;
+  w.startDataChannelWatchdog(unleased);
+  assert.equal(w._dataChannelWatchdog.phase, 'negotiation');
+  unleased.readyState = 'open';
+  unleased.onopen();
+  assert.equal(w._dataChannelWatchdog, null);
+  assert.equal(w.ownsDataChannelOwner(w._inputChannelOwner, unleased), true);
+  assert.deepEqual(f.faults, []);
 });

@@ -166,8 +166,9 @@ for (const proof of [false, true]) {
     await flush();
     assert.equal(r.Auth.getGeneration(), 1);
     assert.deepEqual(r.requests, ['verify']);
-    assert.equal(r.nodes.get('startBtn').disabled, true);
-    assert.equal(r.context.__WRD_SHELL__.acknowledgeStartClick(), false);
+    assert.equal(r.nodes.get('startBtn').disabled, false);
+    r.context.__WRD_SHELL__.acknowledgeStartClick();
+    assert.equal(r.signals(), 0, 'pending verification cannot start a Viewer');
     // Select settings while verification is pending: warmup must read them now.
     r.WebRTC.networkMode = 'auto';
     r.WebRTC.selectedTurnServerId = 'current-turn';
@@ -177,10 +178,7 @@ for (const proof of [false, true]) {
     assert.equal(warmupUrl, 'http://fixture/api/viewer-bootstrap?turnServerId=current-turn');
     assert.equal(r.controllers[0].getSnapshot().state, 'ready');
     assert.deepEqual(r.requests, ['verify', 'bootstrap']);
-    assert.equal(r.signals(), 0, 'verification and warmup must not start a Viewer');
-    assert.equal(r.admissions(), 0);
-    r.setTime(200);
-    await r.context.__WRD_SHELL__.acknowledgeStartClick();
+    assert.equal(r.signals(), 1, 'verified queued intent starts exactly once');
     assert.deepEqual(r.requests, ['verify', 'bootstrap']);
     assert.equal(r.admissions(), proof ? 0 : 1);
     assert.equal(r.signals(), 1);
@@ -219,7 +217,7 @@ test('unavailable verify gates shell and direct Start; explicit verify retry ena
   const r = runtime({ verify: () => verified ? json(200, { valid: true }) : proxy403() });
   await flush();
   assert.equal(r.tokens.get('wrd_token'), 'fixture-token');
-  assert.equal(r.nodes.get('startBtn').disabled, true);
+  assert.equal(r.nodes.get('startBtn').disabled, false);
   assert.deepEqual(r.requests, ['verify'], 'unavailable verification must not preload');
   r.context.__WRD_SHELL__.acknowledgeStartClick();
   await r.WebRTC.startViewer(r.controllers[0]);
@@ -275,7 +273,7 @@ test('unauthorized production verification does not preload or start and preserv
   assert.equal(r.Auth.getCheck().state, 'unauthorized');
   assert.equal(r.tokens.has('wrd_token'), false);
   assert.equal(r.context.location.href, 'index.html');
-  assert.equal(r.nodes.get('startBtn').disabled, true);
+  assert.equal(r.nodes.get('startBtn').disabled, false);
   assert.equal(r.context.__WRD_SHELL__.acknowledgeStartClick(), false);
   assert.equal(r.admissions(), 0);
   assert.equal(r.signals(), 0);
@@ -323,7 +321,7 @@ test('successful old bootstrap cannot initialize a newer unverified auth generat
   resolveOld(json(200, { schemaVersion: 1, webrtc: {} }));
   await start;
   assert.equal(r.inits(), 0);
-  assert.equal(r.nodes.get('startBtn').disabled, true);
+  assert.equal(r.nodes.get('startBtn').disabled, false);
   assert.equal(r.tokens.get('wrd_token'), 'new-token');
 });
 

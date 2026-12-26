@@ -167,8 +167,14 @@ html:fullscreen body.fullscreen-active .fullscreen-exit-overlay {
   white-space: nowrap;
 }
 
+.input-recovery-status[aria-busy="true"] + .input-recovery-actions #inputRecoveryControlBtn {
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
 html:fullscreen body.fullscreen-active .input-recovery-notice {
-  top: calc(12px + env(safe-area-inset-top, 0px));
+  top: calc(var(--touch-min) + 12px + env(safe-area-inset-top, 0px));
 }
 
 /* ========== Video ========== */
@@ -309,6 +315,17 @@ body.tunnel-relay-active #remoteVideo {
   pointer-events: auto;
 }
 
+/* Keep a live read-only picture visible while the user waits for control. */
+.stream-placeholder.is-control-wait {
+  inset: auto 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  margin: auto;
+  max-width: 460px;
+  padding: 10px;
+  background: rgba(15, 23, 42, .94);
+  pointer-events: none;
+}
+.stream-placeholder.is-control-wait p { margin: 0; color: var(--text-primary); }
+.stream-placeholder.is-control-wait .spinner,
 .stream-placeholder:not(.is-connecting) .spinner {
   display: none;
 }
@@ -1866,11 +1883,95 @@ body.mobile-layout-managed #statusBar .status-actions {
 }
 
 body.mobile-layout-managed #statusBar .status-metrics,
-body.mobile-layout-managed #statusBar > .status,
-body.mobile-layout-managed #statusBar > .key-input-display,
-body.mobile-layout-managed #statusBar > .control-status {
+body.mobile-layout-managed #statusBar > .key-input-display {
   display: none;
 }
+
+body.mobile-layout-managed #statusBar > .status,
+body.mobile-layout-managed #statusBar > .control-status {
+  position: sticky;
+  z-index: 2;
+  order: -1;
+  flex: 0 0 78px;
+  max-width: 78px;
+  display: block;
+  padding: 0 4px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--bg-surface, #0f172a);
+}
+body.mobile-layout-managed #statusBar > .status { left: 0; }
+body.mobile-layout-managed #statusBar > .control-status { left: 86px; }
+
+.mobile-fullscreen-status { display: none; }
+html:fullscreen body.fullscreen-active.mobile-layout-managed .mobile-fullscreen-status {
+  display: block;
+  position: fixed;
+  z-index: 349;
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  left: calc(8px + env(safe-area-inset-left, 0px));
+  max-width: calc(100vw - 140px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, .92);
+  color: #fff;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: auto;
+}
+.recovery-actions button {
+  min-height: var(--touch-min);
+  margin-top: 8px;
+  padding: 10px 16px;
+}
+.recovery-actions button:not(#recoveryRetryBtn) {
+  background: #24344a;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.terminal-close-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, .72);
+}
+.terminal-close-card {
+  width: min(100%, 480px);
+  max-height: 100%;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 20px;
+  border-radius: 12px;
+  background: #172033;
+  color: #fff;
+}
+.terminal-close-card h2 { font-size: 18px; }
+.terminal-close-card p { margin: 12px 0 20px; line-height: 1.6; }
+.terminal-primary-btn.danger {
+  background: #932f3b;
+  border-color: #c45563;
+  color: #fff;
+}
+.terminal-primary-btn.danger:hover { background: #ac3543; }
+.terminal-close-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.terminal-close-actions button { min-height: 44px; }
 
 body.mobile-layout-managed #statusBar .control-btn {
   min-height: var(--touch-min);

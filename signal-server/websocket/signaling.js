@@ -615,15 +615,16 @@ function setupSignaling(io, options = {}) {
     onActiveStall({ viewerId }) {
       const progress = mediaActivityProgress.get(viewerId);
       const lease = desktopLease.getActiveLease(viewerId);
-      if (!connections.host || !progress || !lease
-        || !isValidConnectionAttemptId(progress.connectionAttemptId)
+      if (!connections.host || connections.host.connected === false) return 'host-offline';
+      if (!lease) return 'no-lease';
+      if (!progress || !isValidConnectionAttemptId(progress.connectionAttemptId)
         || !isValidConnectionAttemptSequence(progress.connectionAttemptSequence)
         || !isValidConnectionAttemptSequence(progress.generation)
-        || progress.generation < 1) return false;
+        || progress.generation < 1) return 'invalid-context';
       const requestSequence = isValidConnectionAttemptSequence(progress.recoveryRequestSequence)
         ? progress.recoveryRequestSequence + 1 : 1;
       progress.recoveryRequestSequence = requestSequence;
-      connections.host.emit('request-keyframe', {
+      return connections.host.emit('request-keyframe', {
         schemaVersion: 2,
         viewerId,
         reason: 'media-stalled-recovery',
@@ -633,8 +634,7 @@ function setupSignaling(io, options = {}) {
         connectionAttemptSequence: progress.connectionAttemptSequence,
         generation: progress.generation,
         requestSequence,
-      });
-      return true;
+      }) !== false;
     },
     onStale({ viewerId, reason }) {
       const viewer = connections.viewers.get(viewerId);

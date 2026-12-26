@@ -730,7 +730,7 @@ const ChromeLayout = {
     const phase = UI_PHASES.includes(snapshot.uiPhase) ? snapshot.uiPhase : 'idle';
     const active = snapshot.activeControl === true && snapshot.controlTransition !== true;
     const mediaReady = snapshot.streamReady === true && CONTROL_PHASES.includes(phase);
-    const canConnect = snapshot.authVerified !== false && (phase === 'idle' || phase === 'disconnected');
+    const canConnect = phase === 'idle' || phase === 'disconnected';
     const canMediaActions = ['media-pending', ...CONTROL_PHASES].includes(phase);
     const terminalActive = terminalActiveFor(snapshot);
     const controlPhase = CONTROL_PHASES.includes(phase);
@@ -741,7 +741,7 @@ const ChromeLayout = {
     return {
       canConnect,
       canRequestControl: !terminalActive && controlPhase && !active && !transitioning,
-      canSendDesktopInput: !terminalActive && mediaReady && active,
+      canSendDesktopInput: !terminalActive && mediaReady && active && snapshot.desktopInputAllowed !== false,
       canRefresh: !terminalActive && canMediaActions,
       canPause: !terminalActive && controlPhase,
       // Disconnect is a session-level escape hatch and must remain available
@@ -828,9 +828,9 @@ const ChromeLayout = {
     const request = root.getElementById?.('requestControlBtn') || root.querySelector?.('#requestControlBtn');
     if (request) {
       const leaseFree = capabilities.canRequestControl === true;
-      deriveNode(request, { hidden: !leaseFree && snapshot.activeControl === true,
+      deriveNode(request, { hidden: !capabilities.controlPhase || (!leaseFree && snapshot.activeControl === true),
         disabled: !leaseFree, ariaDisabled: String(!leaseFree),
-        ...(!leaseFree ? { title: snapshot.controlTransition === true ? '控制权正在切换' : '当前已由其他观察者控制' } : {}),
+        title: !leaseFree && snapshot.controlTransition === true ? '控制权正在切换' : '',
       });
     }
     const terminalTab = root.getElementById?.('terminalTabBtn') || root.querySelector?.('#terminalTabBtn');

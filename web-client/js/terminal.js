@@ -309,6 +309,11 @@ const TerminalPanel = {
       newButton: document.getElementById('terminalNewBtn'),
       detachButton: document.getElementById('terminalDetachBtn'),
       closeButton: document.getElementById('terminalCloseBtn'),
+      closeDialog: document.getElementById('terminalCloseDialog'),
+      closeDescription: document.getElementById('terminalCloseDescription'),
+      closeConfirm: document.getElementById('terminalCloseConfirm'),
+      closeLeave: document.getElementById('terminalCloseLeave'),
+      closeCancel: document.getElementById('terminalCloseCancel'),
       takeoverButton: document.getElementById('terminalTakeoverBtn'),
       sessionTabs: document.getElementById('terminalSessionTabs'),
       status: document.getElementById('terminalStatus'),
@@ -338,7 +343,20 @@ const TerminalPanel = {
     });
     this.elements.closeButton?.addEventListener('click', () => {
       const active = this.state.activeSessionId();
-      if (active) this.closeSession(active);
+      if (active) this.requestCloseSession(active);
+    });
+    this.elements.closeConfirm?.addEventListener('click', () => this.resolveCloseSession('confirm'));
+    this.elements.closeLeave?.addEventListener('click', () => this.resolveCloseSession('leave'));
+    this.elements.closeCancel?.addEventListener('click', () => this.resolveCloseSession('cancel'));
+    this.elements.closeDialog?.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); this.resolveCloseSession('cancel'); }
+      if (event.key !== 'Tab') return;
+      const buttons = [this.elements.closeConfirm, this.elements.closeLeave, this.elements.closeCancel].filter(Boolean);
+      const index = buttons.indexOf(document.activeElement);
+      if (index < 0 || (!event.shiftKey && index === buttons.length - 1) || (event.shiftKey && index === 0)) {
+        event.preventDefault();
+        buttons[event.shiftKey ? buttons.length - 1 : 0]?.focus();
+      }
     });
     this.elements.takeoverButton?.addEventListener('click', () => {
       const active = this.state.activeSessionId();
@@ -613,6 +631,7 @@ const TerminalPanel = {
       this.render();
     });
     this.socket.on('disconnect', () => {
+      if (this.closeDialogSessionId) this.resolveCloseSession('cancel');
       this.resetEchoControllers('disconnect');
       this.socketState = 'disconnected';
       this.stopWebRtcTransport('socket-disconnect');
@@ -1764,6 +1783,31 @@ const TerminalPanel = {
     this.render();
   },
 
+  requestCloseSession(sessionId) {
+    const session = this.state.getSession(sessionId);
+    if (!session || sessionId !== this.state.activeSessionId() || !this.attachedSessionIds.has(sessionId)
+        || !this.socket?.connected || this.pendingCloseSessionIds.has(sessionId)) return false;
+    this.closeDialogSessionId = sessionId;
+    const count = Number(session.observerCount);
+    const impact = Number.isInteger(count) && count > 0 ? `最近有 ${count} 人连接，人数可能变化` : '当前受影响人数无法确认';
+    if (this.elements.closeDescription) this.elements.closeDescription.textContent = `结束“${session.title || sessionId}”将终止所有人的会话，${impact}。仅离开不会结束会话。`;
+    if (this.elements.closeDialog) this.elements.closeDialog.hidden = false;
+    this.elements.closeCancel?.focus();
+    return true;
+  },
+
+  resolveCloseSession(choice) {
+    const sessionId = this.closeDialogSessionId;
+    this.closeDialogSessionId = null;
+    if (this.elements.closeDialog) this.elements.closeDialog.hidden = true;
+    if (!sessionId) return;
+    this.elements.closeButton?.focus();
+    if (!this.socket?.connected || sessionId !== this.state.activeSessionId()
+        || !this.state.getSession(sessionId) || !this.attachedSessionIds.has(sessionId)) return;
+    if (choice === 'confirm') this.closeSession(sessionId);
+    else if (choice === 'leave') this.detachSession(sessionId);
+  },
+
   closeSession(sessionId) {
     if (!this.socket?.connected) {
       this.setStatus('终端连接不可用，请稍后重试', 'warning');
@@ -1782,6 +1826,7 @@ const TerminalPanel = {
       return false;
     }
     if (!this.attachedSessionIds.has(sessionId)) return false;
+    if (this.closeDialogSessionId === sessionId) this.resolveCloseSession('cancel');
     this.socket.emit('terminal:detach_session', { sessionId, reason: 'user-detach' });
     // Keep the local attachment until the server confirms detach; this avoids
     // diverging from shared-session truth when a request is rejected.
@@ -1790,6 +1835,7 @@ const TerminalPanel = {
   },
 
   activateSession(sessionId, options = {}) {
+    if (this.closeDialogSessionId && this.closeDialogSessionId !== sessionId) this.resolveCloseSession('cancel');
     this.state.setActive(sessionId);
     const activeSessionId = this.state.activeSessionId();
     if (activeSessionId === sessionId && this.userDetachedSessionId === sessionId) {
@@ -2044,6 +2090,7 @@ const TerminalPanel = {
   },
 
   destroySocket() {
+    if (this.closeDialogSessionId) this.resolveCloseSession('cancel');
     if (this.socket?.disconnect) {
       this.socket.disconnect();
     }
@@ -2230,10 +2277,14 @@ const TerminalPanel = {
       this.elements.takeoverButton.classList.toggle('hidden', !canTakeover);
       this.elements.takeoverButton.disabled = !canTakeover;
     }
+    if (this.closeDialogSessionId && (!authorized || !connected || !activeSession
+        || !activeAttached || activeId !== this.closeDialogSessionId)) {
+      this.resolveCloseSession('cancel');
+    }
     if (this.elements.closeButton) {
       const canClose = Boolean(authorized && activeAttached && activeSession);
       this.elements.closeButton.classList.toggle('hidden', !canClose);
-      this.elements.closeButton.disabled = !connected || !canClose;
+      this.elements.closeButton.disabled = !connected || !canClose || this.pendingCloseSessionIds.has(activeId);
     }
     if (this.elements.sessionInfo) {
       if (!activeSession) {

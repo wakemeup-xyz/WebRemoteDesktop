@@ -67,7 +67,7 @@ function mountLogin() {
     server: '服务暂不可用，请稍后重试', 'invalid-response': '服务器响应无效，请重试',
   };
   const view = {
-    setPending(pending) { button.disabled = pending; button.textContent = pending ? '连接中…' : '连接'; },
+    setPending(pending) { button.disabled = pending; button.textContent = pending ? '正在登录…' : '登录'; },
     showError(reason) {
       error.textContent = messages[reason] || '';
       if (reason) input.setAttribute('aria-invalid', 'true');
@@ -81,6 +81,9 @@ function mountLogin() {
     view,
   });
   let controller = createController();
+  const loadRetry = document.getElementById('loginLoadRetry');
+  if (loadRetry) loadRetry.hidden = true;
+  view.setPending(false);
   form.addEventListener('submit', (event) => { event.preventDefault(); controller.submit(input.value); });
   window.addEventListener('pagehide', () => controller.dispose());
   window.addEventListener('pageshow', (event) => {

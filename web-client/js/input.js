@@ -490,6 +490,10 @@ const Input = {
   },
 
   cancelControlLeaseRecovery() {
+    if (this._preserveUserReleaseDraft) {
+      this._preserveRecoveryDraft = true;
+      return;
+    }
     if (!this._preserveRecoveryDraft) return;
     this._preserveRecoveryDraft = false;
     this._transportContextRecoveryPending = null;
@@ -1932,7 +1936,19 @@ const Input = {
     // Host deliberately did not commit the failed write. Rewind only to its
     // reported applied prefix; the failure remains visible to the caller and
     // is never converted into an applied result.
-    this._desktopWriteSequence = appliedSeq;
+    // A later write can reach Host before the recovery reset sent over a
+    // different transport. Keep that exact outstanding reset in the sent
+    // bound; do not authorize any later sequence or preserve a failed reset.
+    const inFlightResetSeq = [...protectedIds]
+      .filter((id) => !inputIds.includes(id))
+      .map((id) => this._desktopWritePending.get(id))
+      .filter((record) => record && !record.retired && record.type === 'mouse'
+        && record.action === 'reset' && record.leaseId === this.activeControlLease?.leaseId
+        && record.leaseEpoch === this.activeControlLease?.leaseEpoch
+        && record.connectionAttemptId === this._currentConnectionAttemptId()
+        && (record.transport !== 'socket' || this._recordSocketIsCurrent(record)))
+      .reduce((max, record) => Math.max(max, record.seq), appliedSeq);
+    this._desktopWriteSequence = inFlightResetSeq;
     this._desktopWritePending.forEach((record, inputId) => {
       if (record.seq > appliedSeq && !protectedIds.has(inputId)) {
         this._deleteDesktopPending(inputId);
@@ -2348,7 +2364,13 @@ const Input = {
         // Releasing is deliberately separate from acquiring. This prevents a
         // recovery click from silently taking over a control lease again.
         this._recoveryControlReacquireRequired = true;
-        webRtc.releaseControl?.('input-recovery-user');
+        const mobile = this.mobileTextInputAdapter?.getSnapshot?.() || {};
+        this._preserveUserReleaseDraft = Boolean(mobile.hasPending || mobile.composing);
+        try {
+          webRtc.releaseControl?.('input-recovery-user');
+        } finally {
+          this._preserveUserReleaseDraft = false;
+        }
       } else if (this._recoveryControlReacquireRequired) {
         // The second, explicit click is the only path that requests a lease.
         webRtc.requestControl?.();
@@ -2489,15 +2511,14 @@ const Input = {
       renderKeyboardUi(retry, { disabled: !hasActiveControl || waiting || (!failed && !surfaceBlocked && !retryableContext) });
     }
     if (control) {
-      const canOfferControl = show && (!hasActiveControl || (!draftBlocked && !mobile.composing))
-        && !webRtc?.manualDisconnect && !webRtc?._superseded;
+      const canOfferControl = show && !webRtc?.manualDisconnect && !webRtc?._superseded;
       renderKeyboardUi(control, { hidden: !canOfferControl });
       // Releasing the current lease is a safe escape hatch even while the
       // dual reset is waiting. Only an in-flight control transition disables
       // the button; retry itself remains non-repeatable during `waiting`.
       renderKeyboardUi(control, { disabled: controlTransitioning
         || (!hasActiveControl && (offline || webRtc?.controlState?.hostOnline === false)) });
-      renderKeyboardUi(control, { textContent: hasActiveControl ? '重新获取控制'
+      renderKeyboardUi(control, { textContent: hasActiveControl ? '释放当前控制'
         : otherController ? '请求接管' : '请求控制' });
       renderKeyboardUi(control, {}, { 'aria-label': control.textContent });
     }
@@ -2505,6 +2526,7 @@ const Input = {
       renderKeyboardUi(draft, { hidden: !draftBlocked });
       renderKeyboardUi(draft, { disabled: !draftBlocked });
     }
+    webRtc?.syncInputGateUI?.();
   },
 
   updateMobileTextInputState(snapshot = null) {
@@ -3256,7 +3278,7 @@ const Input = {
           this._geometryAbortedPointerId = null;
           return;
         }
-        if (!this.isActive && this._pressedMouseButtons.size === 0) return;
+        if (!trackedRelease) return;
         if (!this.validateGeometry(element)) return;
         this._recordInputGate('pointer', 'up', { allowed: true, blockedReasons: [] });
         event.preventDefault(); const coords = this.getRelativeCoords(event, true) || this._lastPointerCoords;

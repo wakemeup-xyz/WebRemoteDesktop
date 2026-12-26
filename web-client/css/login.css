@@ -75,7 +75,26 @@ button[type="submit"] {
   transition: transform 0.2s, box-shadow 0.2s;
 }
 
-button[type="submit"]:hover {
+button[type="submit"]:disabled {
+  opacity: .7;
+  cursor: wait;
+}
+
+#loginLoadRetry:not([hidden]) {
+  display: block;
+  padding: 14px 0;
+  text-align: center;
+  color: #bfdbfe;
+  font-size: 14px;
+  animation: reveal-login-retry 0s 5s backwards;
+}
+
+@keyframes reveal-login-retry {
+  from { visibility: hidden; }
+  to { visibility: visible; }
+}
+
+button[type="submit"]:enabled:hover {
   transform: translateY(-2px);
   box-shadow: 0 4px 20px rgba(74, 158, 255, 0.4);
 }

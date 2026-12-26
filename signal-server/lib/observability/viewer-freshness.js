@@ -85,7 +85,7 @@ function createViewerFreshnessRegistry(options = {}) {
       suspendedAgeMs: boundedAge(at, viewer.suspendedSince),
       activeStallAgeMs: boundedAge(at, viewer.activeStallSince),
       activeRecoveryAfterMs,
-      activeRecoveryRequested: viewer.activeRecoveryEmitted,
+      activeRecoveryRequested: viewer.recoveryOutcome === 'sent',
       staleAfterMs,
     };
   }
@@ -105,7 +105,7 @@ function createViewerFreshnessRegistry(options = {}) {
         lastMediaAt: at, lastStatsAt: null, lastHeartbeatAt: null,
         lastDecodedAt: null, lastReceivedAt: null, suspendedSince: null,
         mediaStalledEmitted: false, staleEmitted: false, released: false,
-        activeStallSince: null, activeRecoveryEmitted: false, lastMediaAckAt: null,
+        activeStallSince: null, recoveryOutcome: null, lastMediaAckAt: null,
       };
       viewers.set(viewerId, viewer);
     }
@@ -148,20 +148,27 @@ function createViewerFreshnessRegistry(options = {}) {
     if (activeStalled && viewer.activeStallSince === null) viewer.activeStallSince = at;
     const activeStallAge = boundedAge(at, viewer.activeStallSince);
     if (activeStalled && activeStallAge !== null && activeStallAge >= activeRecoveryAfterMs
-      && !viewer.activeRecoveryEmitted) {
-      viewer.activeRecoveryEmitted = true;
-      event(viewer, 'media_stall_recovery_requested', {
-        reason: 'no-fresh-frame', lastFrameAgeMs: frameAge, lastProgressAgeMs: progressAge,
+      && viewer.recoveryOutcome === null) {
+      // Consume the one opportunity even when there is no lease. Only a
+      // confirmed socket dispatch may be reported as a request.
+      viewer.recoveryOutcome = 'not-sent';
+      try {
+        const result = options.onActiveStall?.({ viewerId: viewer.viewerId, snapshot: snapshot(viewer) });
+        if (result === true) viewer.recoveryOutcome = 'sent';
+        else if (['no-lease', 'host-offline', 'invalid-context'].includes(result)) viewer.recoveryOutcome = result;
+      } catch { viewer.recoveryOutcome = 'callback-error'; }
+      const sent = viewer.recoveryOutcome === 'sent';
+      event(viewer, sent ? 'media_stall_recovery_requested' : 'media_stall_recovery_skipped', {
+        reason: sent ? 'no-fresh-frame' : viewer.recoveryOutcome,
+        lastFrameAgeMs: frameAge, lastProgressAgeMs: progressAge,
         recoveryAfterMs: activeRecoveryAfterMs,
       });
-      try { options.onActiveStall?.({ viewerId: viewer.viewerId, snapshot: snapshot(viewer) }); }
-      catch { /* Recovery observation must not affect socket or lease operations. */ }
     }
     // Active media is released only after a recovery opportunity and a second
     // bounded window with no progress. This avoids treating a transient pause
     // as a dead session.
     if (activeStalled && activeStallAge !== null && activeStallAge >= activeReleaseAfterMs
-      && viewer.activeRecoveryEmitted && !viewer.staleEmitted
+      && viewer.recoveryOutcome !== null && !viewer.staleEmitted
       && (progressAge === null || progressAge >= staleAfterMs)) {
       viewer.staleEmitted = true;
       event(viewer, 'session_stale_detected', {
@@ -250,7 +257,7 @@ function createViewerFreshnessRegistry(options = {}) {
       viewer.mediaStalledEmitted = false;
       viewer.staleEmitted = false;
       viewer.activeStallSince = null;
-      viewer.activeRecoveryEmitted = false;
+      viewer.recoveryOutcome = null;
     }
     if (typeof data.applied === 'boolean' && at !== null) viewer.lastMediaAckAt = at;
     if (Number.isSafeInteger(data.generation) && data.generation >= 1) viewer.generation = data.generation;
@@ -270,9 +277,10 @@ function createViewerFreshnessRegistry(options = {}) {
     if (decoded > 0) {
       viewer.lastDecodedAt = at;
       viewer.mediaState = 'active';
+      if (viewer.activeStallSince !== null) event(viewer, 'media_stall_decode_resumed');
       viewer.mediaStalledEmitted = false;
       viewer.activeStallSince = null;
-      viewer.activeRecoveryEmitted = false;
+      viewer.recoveryOutcome = null;
     }
     evaluate(viewer, at);
     return snapshot(viewer);

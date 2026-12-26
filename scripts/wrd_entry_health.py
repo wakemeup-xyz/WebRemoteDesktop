@@ -23,9 +23,11 @@ else:
     from wrd_deadline import Deadline, run_owned_probe
 
 LAYERS = ('origin-health', 'formal-health', 'login-html', 'viewer-html', 'core-asset', 'passive-runtime')
-STAGES = {'dns', 'connect', 'tls', 'headers', 'body', 'content', 'deadline', 'passive'}
+ASSET_LAYERS = ('login-html', 'viewer-html', 'core-asset')
+STAGES = {'worker', 'dns', 'connect', 'tls', 'headers', 'body', 'content', 'deadline', 'passive'}
 REASONS = {'ok', 'not-configured', 'unavailable', 'dns-failed', 'connect-failed', 'tls-failed',
-           'timeout', 'deadline-exceeded', 'http-auth', 'http-status', 'health-invalid',
+           'timeout', 'deadline-exceeded', 'budget-exhausted', 'worker-failed',
+           'http-auth', 'http-status', 'health-invalid',
            'content-limit', 'empty-content', 'invalid-target', 'invalid-manifest', 'invalid-response'}
 ROUTES = {'origin', 'formal', 'proxy', 'unknown'}
 RECOVERABLE = {'dns-failed', 'connect-failed', 'tls-failed', 'http-status', 'health-invalid'}
@@ -169,23 +171,35 @@ def _owned_fetch(layer, *, target, deadline, limit, proxy_mode):
     if not _valid_target(target):
         return probe_result(layer, reason='invalid-target', proxy=proxy_mode)
     duration = deadline.remaining()
+    # Leave the final worker cleanup reserve for the owner, rather than
+    # starting more Python interpreters after a slow health/asset check.
+    if duration <= 0 or (layer in ASSET_LAYERS and duration <= 0.25):
+        return probe_result(layer, stage='deadline', reason='budget-exhausted', proxy=proxy_mode)
     command = [sys.executable, str(Path(__file__).resolve()), '--probe-worker', layer,
                '--url', target, '--timeout', str(duration), '--deadline-at', str(deadline.ends_at),
                '--proxy-mode', proxy_mode]
     probe = run_owned_probe(command, deadline=deadline, allowed_executables={sys.executable})
-    try:
-        if probe['outcome'] == 'ok':
-            return sanitize_probe(json.loads(probe['stdout']), layer)
-    except (ValueError, TypeError):
-        pass
-    return probe_result(layer, stage='deadline', reason='deadline-exceeded', timeout=duration, proxy=proxy_mode)
+    if probe['outcome'] == 'ok':
+        try:
+            response = json.loads(probe['stdout'])
+            if isinstance(response, dict) and response.get('outcome') in ('ok', 'failed', 'unknown'):
+                return sanitize_probe(response, layer)
+        except (ValueError, TypeError, KeyError):
+            pass
+        stage, reason = 'worker', 'invalid-response'
+    elif probe['outcome'] == 'timeout':
+        stage, reason = 'deadline', 'deadline-exceeded'
+    else:
+        stage, reason = 'worker', 'worker-failed'
+    return probe_result(layer, stage=stage, reason=reason, elapsed=duration-deadline.remaining(),
+                        timeout=duration, proxy=proxy_mode)
 
 
 def _observe(layer, target, *, deadline, fetch, now, proxy_mode):
     started, budget = now(), deadline.remaining()
     limit = 1024 * 1024 if layer == 'core-asset' else 64 * 1024
     if deadline.expired():
-        return probe_result(layer, stage='deadline', reason='deadline-exceeded', proxy=proxy_mode)
+        return probe_result(layer, stage='deadline', reason='budget-exhausted', proxy=proxy_mode)
     try:
         response = fetch(layer, target=target, deadline=deadline, limit=limit, proxy_mode=proxy_mode)
         if isinstance(response, dict):
@@ -219,16 +233,20 @@ def _asset_path(manifest):
     return None
 
 
-def probe_layers(config, *, deadline, fetch=None, now=time.monotonic, include_assets=True, proxy_mode='environment'):
+def probe_layers(config, *, deadline, fetch=None, now=time.monotonic, include_assets=True,
+                 asset_offset=0, proxy_mode='environment'):
     if proxy_mode not in {'environment', 'direct'}:
         raise ValueError('invalid proxy mode')
     fetch = fetch or _owned_fetch
     rows = []
     targets = {'origin-health': config.get('origin'), 'formal-health': config.get('formal')}
     if include_assets:
-        targets.update({name: config.get(name) for name in ('login-html', 'viewer-html')})
+        assets = {name: config.get(name) for name in ('login-html', 'viewer-html')}
         asset = _asset_path(config.get('manifest'))
-        targets['core-asset'] = urllib.parse.urljoin(config.get('formal', ''), '/' + asset) if asset else None
+        assets['core-asset'] = urllib.parse.urljoin(config.get('formal', ''), '/' + asset) if asset else None
+        offset = asset_offset % len(ASSET_LAYERS)
+        for name in ASSET_LAYERS[offset:] + ASSET_LAYERS[:offset]:
+            targets[name] = assets[name]
     for layer, target in targets.items():
         if target:
             # HTML can only be same-origin paths. Never follow manifest URLs or redirects.
@@ -246,7 +264,7 @@ def probe_layers(config, *, deadline, fetch=None, now=time.monotonic, include_as
     passive = config.get('passive-runtime')
     rows.append(sanitize_probe(passive, 'passive-runtime') if isinstance(passive, dict)
                 else probe_result('passive-runtime', stage='passive'))
-    return rows
+    return sorted(rows, key=lambda row: LAYERS.index(row['layer']))
 
 
 def _fallback_deadline(deadline):

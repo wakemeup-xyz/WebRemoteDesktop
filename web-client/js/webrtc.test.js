@@ -3724,6 +3724,7 @@ test('scheduleReconnect uses exponential backoff and exhausts relay hard refresh
 
     WebRTC.reconnectTimer = null;
     WebRTC._relayHardRefreshCount = 5;
+    WebRTC.controlState = { state: 'ACTIVE', controller: true, hostOnline: true, lease: { leaseId: 'test', leaseEpoch: 1 } };
     WebRTC.updateNetworkUI = () => {};
     const before = timers.length;
     WebRTC.scheduleReconnect('pc-failed');
@@ -6527,7 +6528,8 @@ test('manual refresh bypasses recovery cooldown', async () => {
 
 test('refresh keeps _refreshing true until settled', async () => {
   const { WebRTC } = loadWebRTC();
-  WebRTC.socket = { connected: true };
+  WebRTC.socket = { connected: true, emit() {} };
+  WebRTC.controlState = { state: 'ACTIVE', controller: true, hostOnline: true, lease: { leaseId: 'test', leaseEpoch: 1 } };
   WebRTC.networkMode = 'relay';
   WebRTC.hasTurnConfigured = () => true;
   WebRTC.stopTunnelRelay = () => {};
@@ -6564,7 +6566,8 @@ test('stale pc-connected dc-wait timer cannot clear a newer refresh', async () =
   WebRTC.replayMediaActivityIntent = () => {};
   WebRTC.createPeerConnection = () => {};
   WebRTC.createOffer = () => {};
-  WebRTC.socket = { connected: true };
+  WebRTC.socket = { connected: true, emit() {} };
+  WebRTC.controlState = { state: 'ACTIVE', controller: true, hostOnline: true, lease: { leaseId: 'test', leaseEpoch: 1 } };
   WebRTC.networkMode = 'stun';
   WebRTC.pc = { close() {} };
   WebRTC._refreshing = true;
@@ -6721,7 +6724,8 @@ test('rebindActiveKeyboardLease reapplies the current control lease', () => {
 
 test('refresh with last-frame hold keeps the full-screen loader hidden', async () => {
   const { WebRTC, context } = loadWebRTC();
-  WebRTC.socket = { connected: true };
+  WebRTC.socket = { connected: true, emit() {} };
+  WebRTC.controlState = { state: 'ACTIVE', controller: true, hostOnline: true, lease: { leaseId: 'test', leaseEpoch: 1 } };
   WebRTC.networkMode = 'relay';
   WebRTC.hasTurnConfigured = () => true;
   WebRTC.stopTunnelRelay = () => {};
@@ -9616,7 +9620,7 @@ test('after-grace ownership: retired producers cannot revive', async () => {
   f.w.freezeControl('signal-disconnect'); await f.w.refresh({ reason: 'signal-reconnected' });
   const orphan = f.w.pc, oldOwner = f.w._peerCallbackOwner, oldChannel = f.w.inputChannel;
   const watchdog = f.w._dataChannelWatchdog;
-  assert.ok(watchdog); const watchdogCallback = f.timers.get(watchdog.timer).fn;
+  assert.equal(watchdog, null, 'unleased peer must not run a negotiation timer');
   const priorTimers = new Set(f.timers.keys());
   const stream = await f.connect(orphan);
   const fallback = [...f.timers].filter(([id, timer]) => !priorTimers.has(id) && timer.ms === 8000 && !timer.interval);
@@ -9631,7 +9635,7 @@ test('after-grace ownership: retired producers cannot revive', async () => {
     ['ICE candidate', () => orphanIce({ candidate: { candidate: 'offline-candidate' } })],
     ['DC open', oldChannel.onopen], ['DC close', oldChannel.onclose],
     ['DC message', () => oldMessage({ data: JSON.stringify({ type: 'capture_stats', fps: 999 }) })],
-    ['watchdog', watchdogCallback], ['stats sample', () => sample.onSample({ framesDecoded: 500, framesReceived: 500 })],
+    ['stats sample', () => sample.onSample({ framesDecoded: 500, framesReceived: 500 })],
     ['stats error', () => sample.onError(new Error('offline queued error'))],
     ['rVFC', () => oldFrame(2200, {})], ['metadata', f.video.onloadedmetadata], ['playing', f.video.onplaying],
     ...fallback.map(([, timer]) => ['8s fallback', timer.fn]),
@@ -9726,4 +9730,88 @@ test('after-grace ownership: different leased peer still retires', async () => {
   await f.connect(); f.ackMedia(f.mediaRequest());
   assert.equal(f.w.getMediaAppliedPhase(), 'resuming'); assert.equal(f.input.getEffectiveInputGate().allowed, false);
   f.paint(); f.ackResets(); assert.equal(f.input.getEffectiveInputGate().allowed, true);
+});
+
+test('recovery waits for control before starting negotiation watchdog', async () => {
+  const { WebRTC, context } = loadWebRTC();
+  WebRTC.socket = { connected: true, emit() {} };
+  WebRTC.networkMode = 'auto';
+  WebRTC.controlState = { state: 'FREE', hostOnline: true, controller: false, lease: null };
+  let peers = 0;
+  WebRTC.createPeerConnection = () => { peers++; };
+  WebRTC.stopTunnelRelay = () => {};
+  await WebRTC.refresh({ reason: 'reconnect:negotiation-timeout' });
+  assert.equal(peers, 1);
+  assert.equal(WebRTC._dataChannelWatchdog, null);
+  assert.match(context.document.getElementById('loadingText').textContent, /等待控制/);
+});
+
+test('relay negotiation refresh spends the established recovery budget and manual retry resets it', async () => {
+  const { WebRTC } = loadWebRTC();
+  WebRTC.socket = { connected: true, emit() {} };
+  WebRTC.networkMode = 'relay'; WebRTC.hasTurnConfigured = () => true;
+  WebRTC.hasActiveControl = () => true; WebRTC.controlState.lease = { leaseId: 'test', leaseEpoch: 1 }; WebRTC.stopTunnelRelay = () => {};
+  WebRTC.createPeerConnection = () => {}; WebRTC.createOffer = () => {};
+  WebRTC._relayHardRefreshCount = 2;
+  await WebRTC.refresh({ reason: 'reconnect:negotiation-timeout' });
+  assert.equal(WebRTC._relayHardRefreshCount, 3);
+  WebRTC.markRefreshSettled('test');
+  await WebRTC.refresh({ reason: 'manual' });
+  assert.equal(WebRTC._relayHardRefreshCount, 0);
+});
+
+test('chrome snapshot projects effective desktop gate without recursion', () => {
+  const { WebRTC, context } = loadWebRTC();
+  context.Input = { getEffectiveInputGate: () => ({ allowed: false }) };
+  assert.equal(WebRTC.getChromeSnapshot().desktopInputAllowed, false);
+});
+
+
+test('established relay permits five failed negotiation rebuilds and exposes non-taking-over actions', async () => {
+  const { WebRTC: w, context } = loadWebRTC();
+  const requests = [];
+  w.socket = { connected: true, emit() {} }; w.networkMode = 'relay';
+  w.controlState = { state: 'ACTIVE', controller: true, hostOnline: true, lease: { leaseId: 'lease', leaseEpoch: 1 } };
+  w.hasTurnConfigured = () => true; w.stopTunnelRelay = () => {};
+  let peers = 0; w.createPeerConnection = () => { peers++; }; w.createOffer = () => {};
+  w.requestControl = opts => requests.push(opts); w.updateNetworkUI = () => {};
+  for (let i = 0; i < 6; i++) {
+    w._lastRefreshAt = null; w.markRefreshSettled('test');
+    await w.refresh({ reason: 'reconnect:negotiation-timeout' });
+  }
+  assert.equal(peers, 5); assert.equal(w._relayHardRefreshCount, 5);
+  const retry = context.document.getElementById('recoveryRetryBtn');
+  assert.equal(retry.hidden, false);
+  assert.equal(context.document.getElementById('recoveryNetworkBtn').hidden, false);
+  assert.equal(context.document.getElementById('startBtn').style.display, 'none');
+  w.controlState = { state: 'FREE', controller: false, hostOnline: true, lease: null };
+  retry.onclick(); assert.equal(requests[0].allowTakeover, false); assert.equal(w._relayHardRefreshCount, 0);
+});
+
+test('stable connected relay without a fresh frame does not reset failure budget', () => {
+  const timers = []; const { WebRTC: w } = loadWebRTC({ setTimeout(fn, ms) { const t = { fn, ms }; timers.push(t); return t; }, clearTimeout() {} });
+  w.pc = { connectionState: 'connected' }; w._relayHardRefreshCount = 4; w.hasPaintedFrame = false;
+  w.armStableRecoveryReset(); timers.at(-1).fn(); assert.equal(w._relayHardRefreshCount, 4);
+  w.hasPaintedFrame = true; w.armStableRecoveryReset(); timers.at(-1).fn(); assert.equal(w._relayHardRefreshCount, 0);
+});
+
+
+test('explicit recovery renews spent intent only when visible and free without takeover', () => {
+  const { WebRTC: w, context } = loadWebRTC(); const emitted = [];
+  w.socket = { id: 'socket', connected: true, emit: (...args) => emitted.push(args) };
+  w.controlState = { state: 'FREE', controller: false, hostOnline: true, lease: null };
+  w._controlUserReleased = true; w._controlAcquireIntent = { socket: w.socket, socketId: 'socket', remaining: 0, expiredEpoch: 1, waiting: true };
+  w.showRecoveryActions('control'); const retry = context.document.getElementById('recoveryRetryBtn');
+  context.document.hidden = true; retry.onclick(); assert.equal(emitted.length, 0);
+  context.document.hidden = false; w.controlState.state = 'ACTIVE'; retry.onclick(); assert.equal(emitted.length, 0);
+  w.controlState.state = 'FREE'; retry.onclick();
+  assert.equal(emitted.length, 1); assert.equal(emitted[0][0], 'control-acquire'); assert.equal(emitted[0][1].takeover, false);
+});
+
+test('cancel recovery restores start without logging out', () => {
+  const { WebRTC: w, context } = loadWebRTC(); let logout = 0;
+  context.Auth.logout = () => { logout++; }; w.showRecoveryActions('control');
+  context.document.getElementById('recoveryCancelBtn').onclick();
+  assert.equal(logout, 0); assert.equal(context.document.getElementById('startBtn').style.display, '');
+  assert.match(context.document.getElementById('loadingText').textContent, /已取消/);
 });

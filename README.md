@@ -326,7 +326,7 @@ http://127.0.0.1:8080
 - **不要把** `http://127.0.0.1:5173` **当作当前仓库正式入口**；`5173` 只在显式配置 `dev.link.stockhub.wiki` 时作为可选开发映射存在
 - 前端页面由 `signal-server` 通过 `express.static()` 提供
 - 若看到“等待 Host 上线”，先检查 `signal-server` 和 `python-host` 是否都已启动
-- 页面登录流程保持不变：打开网页 → 输入 Viewer 密码 → 点击“开始学习助手”
+- 页面登录流程为打开网页 → 输入 Viewer 密码 → 点击“登录” → 点击“连接桌面”
 - Viewer 登录密码来自 `VIEWER_ACCESS_PASSWORD`（兼容回退到 `ACCESS_PASSWORD`）
 - Host 使用独立凭据 `HOST_SHARED_SECRET`（兼容回退到 `HOST_PASSWORD` / `ACCESS_PASSWORD`）
 - 连接成功后显示远程 macOS 桌面
@@ -399,7 +399,7 @@ WebRemoteDesktop/
 - [x] Viewer 密码验证通过（使用当前环境变量配置值）
 - [x] Python Host 启动成功
 - [x] Host 连接到信令服务器
-- [x] 浏览器点击“开始学习助手”后建立 WebRTC 连接
+- [x] 浏览器点击“连接桌面”并完成身份验证后建立 WebRTC 连接
 - [x] 浏览器显示桌面画面
 - [x] H.264 视频编码优先
 - [x] 远程鼠标操作响应

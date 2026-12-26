@@ -3182,7 +3182,7 @@ test('page-hidden media freshness records stale lifecycle and releases the viewe
   assert.equal(getConnectionStatus().viewerCount, 0);
 });
 
-test('active media stall requests a current-attempt keyframe before any release', () => {
+function activeStallFixture({ release = false } = {}) {
   resetConnections();
   const io = makeIo();
   const { DesktopControlLease } = require('../lib/desktop-control-lease');
@@ -3231,8 +3231,23 @@ test('active media stall requests a current-attempt keyframe before any release'
   assert.equal(host.sent.some(event => event.event === 'request-keyframe'), false);
   now = 260000;
   viewer.trigger('control-heartbeat', { leaseId: grant.leaseId, leaseEpoch: grant.leaseEpoch });
+  if (release) viewer.trigger('control-release', { reason: 'released' });
   now = 270000;
   tick();
+  return { viewer, host, events };
+}
+
+test('active media stall without a current lease records a skip without requesting a frame', () => {
+  const { host, events } = activeStallFixture({ release: true });
+  assert.equal(host.sent.some(row => row.event === 'request-keyframe'), false);
+  assert.equal(events.some(row => row.event === 'media_stall_recovery_requested'), false);
+  const skip = events.find(row => row.event === 'media_stall_recovery_skipped');
+  assert.equal(skip?.meta.reason, 'no-lease');
+  assert.equal(skip?.meta.activeRecoveryRequested, false);
+});
+
+test('active media stall requests a current-attempt keyframe before any release', () => {
+  const { viewer, host, events } = activeStallFixture();
   const request = host.sent.filter(event => event.event === 'request-keyframe').at(-1)?.data;
   assert.equal(request.reason, 'media-stalled-recovery');
   assert.equal(request.viewerId, viewer.id);

@@ -56,6 +56,23 @@ test('html-shell is marked immediately at shell parse with performance time', ()
   assert.equal(snap.marks[0].atMs, 42.25);
 });
 
+test('start intent waits for both verification and core, and failure clears it', () => {
+  const { shell, elements } = createShellFixture();
+  let starts = 0;
+  shell.setAuthCheck({ state: 'unavailable', reason: 'superseded' });
+  shell.acknowledgeStartClick();
+  shell.installCore(() => starts++);
+  assert.equal(starts, 0);
+  assert.match(elements.loadingText.textContent, /验证/);
+  shell.setAuthCheck({ state: 'verified' });
+  assert.equal(starts, 1);
+  shell.setAuthCheck({ state: 'unavailable', reason: 'superseded' });
+  shell.acknowledgeStartClick();
+  shell.setAuthCheck({ state: 'unavailable', reason: 'network' });
+  shell.setAuthCheck({ state: 'verified' });
+  assert.equal(starts, 1);
+});
+
 test('core deadline is five seconds and leaves a visible retryable state', () => {
   const { elements, fireDeadline, deadlineMs } = createShellFixture();
   assert.equal(deadlineMs(), 5000);
@@ -169,12 +186,13 @@ test('DOMContentLoaded still disables core controls when installCore has not run
 });
 
 
-test('an unverified queued click is discarded and verification success requires a fresh click', () => {
+test('a failed verification discards a queued click and requires a fresh click', () => {
   const { shell } = createShellFixture();
   let calls = 0;
   shell.acknowledgeStartClick();
   shell.installCore(() => { calls++; });
   assert.equal(calls, 0);
+  shell.setAuthCheck({ state: 'unavailable', reason: 'network' });
   assert.equal(shell.snapshot().queuedStart, false);
   shell.setAuthCheck({ state: 'verified' });
   assert.equal(calls, 0);
@@ -194,10 +212,27 @@ test('late core install closes stale failure UI once and retains the deadline fa
   assert.equal(elements.retryButton.hidden, false);
   shell.installCore(() => starts++);
   shell.installCore(() => starts++);
+  // Even a previously verified intent expires at the visible deadline.
+  assert.equal(starts, 0);
+  shell.acknowledgeStartClick();
   assert.equal(starts, 1);
   assert.equal(elements.retryButton.hidden, true);
   assert.ok(shell.snapshot().marks.some((entry) => entry.name === 'core-failed'));
   assert.notEqual(elements.loadingText.textContent, '页面资源加载超时');
   shell.failCore('stale load error');
   assert.equal(elements.retryButton.hidden, true);
+});
+
+test('core load failure cancels queued start even if verified resources arrive later', () => {
+  const { shell, fireDeadline, elements } = createShellFixture();
+  let starts = 0;
+  shell.acknowledgeStartClick();
+  fireDeadline();
+  assert.equal(shell.snapshot().queuedStart, false);
+  assert.equal(elements.retryButton.hidden, false);
+  shell.setAuthCheck({ state: 'verified' });
+  shell.installCore(() => { starts += 1; });
+  assert.equal(starts, 0);
+  shell.acknowledgeStartClick();
+  assert.equal(starts, 1);
 });

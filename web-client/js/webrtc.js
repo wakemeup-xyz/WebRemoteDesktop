@@ -1371,7 +1371,11 @@ const WebRTC = {
     // control-grant can enable input without waiting for another frame — critical
     // on full-relay paths that regularly sit at 0 FPS for multi-second gaps.
     if (!attemptId || attemptId !== this.currentConnectionAttemptId || !this.startupAllowed()) return false;
+    const firstReady = this._mediaReadyConnectionAttemptId !== attemptId;
     this._mediaReadyConnectionAttemptId = attemptId;
+    if (firstReady && this.hasPaintedFrame && this.pc?.connectionState === 'connected') this.armStableRecoveryReset();
+    // A read-only frame proves media readiness, never control ownership.
+    if (firstReady && !this.waitingForControlRecovery()) this.showRecoveryActions(null);
     this.ensureDesktopSessionState()?.applyMedia({ attemptId, event: 'fresh-frame', fresh: true });
     this.clearFirstFrameDeadline();
     this.checkStartupEpisode({ painted: true });
@@ -1976,10 +1980,17 @@ const WebRTC = {
     return hasPaintedFrame === true;
   },
 
+  waitingForControlRecovery() {
+    return (this._recoveryActionStage === 'control' || this._recoveryActionStage === 'foreground')
+      && !this.hasActiveControl();
+  },
+
   hidePaintLoading() {
     const el = document.getElementById('loading');
     if (el) {
-      renderViewerChromeClass(el, 'hidden', true);
+      const waiting = this.waitingForControlRecovery();
+      renderViewerChromeClass(el, 'hidden', !waiting);
+      renderViewerChromeClass(el, 'is-control-wait', waiting);
       renderViewerChromeClass(el, 'is-connecting', false);
     }
     renderViewerChromeClass(document.body, 'stream-connected', true);
@@ -2100,6 +2111,8 @@ const WebRTC = {
       terminalAuthorized,
       modalOpen,
       transportReady,
+      desktopInputAllowed: typeof Input !== 'undefined' && typeof Input.getEffectiveInputGate === 'function'
+        ? Input.getEffectiveInputGate()?.allowed : undefined,
       mobileInputMode,
       // Shared writers use the same final mobile/port capability projection.
       mobileTextInputSupported: typeof Input !== 'undefined' && typeof Input.supportsMobileTextInput === 'function'
@@ -2686,7 +2699,7 @@ const WebRTC = {
     e.timer = null;
     const expired = e.remaining <= 0 || e.paint?.remaining <= 0;
     if (!paused && expired) {
-      this.retireStartupEpisode(e.paint ? 'startup-paint-timeout' : 'startup-media-timeout', { cleanup: true, failure: true });
+      this.retireStartupEpisode(`startup-${this.startupWaitStage()}-timeout`, { cleanup: true, failure: true });
       return;
     }
     if (connected && this.pc && e.paint?.peer !== this.pc) {
@@ -2787,15 +2800,30 @@ const WebRTC = {
     if (start) start.style.display = '';
     if (reason === 'startup-cancelled') updateLoadingText('连接已取消，可以重新开始');
     if (failure) {
-      updateLoadingText(reason === 'startup-paint-timeout'
-        ? '媒体链路已连接，但等待画面超时，请重试' : '等待媒体连接超时，请重试');
+      const messages = {
+        'startup-signal-timeout': '等待信令连接超时，请检查网络后重试',
+        'startup-host-timeout': '等待远程主机上线超时，请稍后重试',
+        'startup-control-timeout': '等待控制权超时，请确认控制权空闲后重试',
+        'startup-paint-timeout': '媒体链路已连接，但等待画面超时，请重试',
+      };
+      updateLoadingText(messages[reason] || '等待媒体连接超时，请重试');
       this.renderStartupControls(true, false);
     }
   },
 
+  // The visible Start deadline bounds the whole operation. The separate DC
+  // watchdog only times actual negotiation once control has been granted.
+  startupWaitStage() {
+    if (!this.socket?.connected) return 'signal';
+    if (!this.hasActiveControl()) return this.controlState?.hostOnline === false ? 'host' : 'control';
+    return this._startupEpisode?.paint ? 'paint' : 'media';
+  },
+
   showSlowStartup() {
     document.getElementById('loading')?.classList.remove('is-connecting');
-    updateLoadingText('连接较慢，仍在等待画面；可以重试或取消');
+    const waiting = { signal: '等待信令连接', host: '等待远程主机上线', control: '等待控制权',
+      media: '正在协商连接', paint: '正在等待第一帧' };
+    updateLoadingText(`连接较慢，${waiting[this.startupWaitStage()]}，可以重试或取消`);
     this.renderStartupControls(true);
   },
 
@@ -4641,6 +4669,9 @@ const WebRTC = {
     // epoch-less FREE. Never let an old FREE revoke an already newer grant.
     if (expiry && lease && (data.state !== 'REVOKING' || !Number.isSafeInteger(data.leaseEpoch)
       || data.leaseEpoch <= lease.leaseEpoch)) return;
+    // Even a handoff to another viewer retires negotiation for this lease.
+    // An outdated FREE was rejected above and cannot retire the new owner.
+    if (lease && !data.controller) this.clearDataChannelPhaseTimer();
     if (expiry && lease) {
       this._retiredControl = { socket: this.socket, socketId: this.socket?.id, through: data.leaseEpoch };
     }
@@ -4651,6 +4682,7 @@ const WebRTC = {
       const intent = this._rememberControlAcquireIntent();
       intent.expiredEpoch = lease.leaseEpoch;
       intent.waiting = true;
+      if (!this.startupPending()) this.showRecoveryActions(document.hidden || this._pageLifecycleHidden ? 'foreground' : 'control');
       if (typeof Input !== 'undefined') Input.onControlLeaseExpired?.();
       try {
         if (typeof Diagnostic !== 'undefined') Diagnostic.cancelLeaseResets?.({
@@ -4774,6 +4806,10 @@ const WebRTC = {
     this.controlState = { ...this.controlState, state: 'ACTIVE', controller: true, lease: grantedLease };
     this._mediaControlLease = { ...this.controlState.lease };
     if (mediaLeaseChanged) this.beginConnectionAttempt('control-identity-changed');
+    if (this._recoveryActionStage === 'control' || this._recoveryActionStage === 'foreground') {
+      this.showRecoveryActions(null);
+      if (this.hasPaintedFrame && this.isCurrentAttemptMediaReady()) this.hidePaintLoading();
+    }
     this.ensureDesktopSessionState()?.applyControl({ attemptId: this.currentConnectionAttemptId, state: 'active' });
     // Restoring Input may synchronously enqueue both resets on this socket.
     this.bindCurrentConnectionAttempt();
@@ -4845,6 +4881,9 @@ const WebRTC = {
 
   freezeControl(reason, reset = true) {
     this._mediaActivityAckScope = null;
+    // A brief signaling suspension can retain the same pending peer and
+    // deadline during startup. Revocation never retains negotiation rights.
+    if (reason !== 'signal-disconnect' || !this.startupPending()) this.clearDataChannelPhaseTimer();
     this.clearRelayOrigin();
     if (['signal-disconnect', 'host-offline', 'viewer-superseded', 'control-revoked'].includes(reason)) {
       this._cancelControlAcquireIntent();
@@ -5171,7 +5210,10 @@ const WebRTC = {
         }
         return;
       }
-      if (this._currentControlAcquireIntent()?.expiredEpoch != null) this._resumeControlAcquireIntent();
+      if (this._currentControlAcquireIntent()?.expiredEpoch != null) {
+        this._resumeControlAcquireIntent();
+        if (!this.hasActiveControl() && !this.startupPending()) this.showRecoveryActions('control');
+      }
       if (this._refreshing || this.manualDisconnect) {
         if (this.hasActiveControl()) this.syncDesktopInputGate();
         this.ensureMediaActiveIfVisible('visibility-visible');
@@ -5283,6 +5325,7 @@ const WebRTC = {
     const statusEl = document.getElementById('controlStatus');
     const button = document.getElementById('requestControlBtn');
     if (statusEl) statusEl.textContent = label;
+    if (!status && this.hasActiveControl()) this.syncInputGateUI();
     if (button) {
       button.hidden = this.hasActiveControl() || transitioning || resetBlocked;
       button.disabled = transitioning || resetBlocked;
@@ -5300,6 +5343,82 @@ const WebRTC = {
     if (typeof Input !== 'undefined') Input.updateInputRecoveryUI?.();
   },
 
+  // This projection is deliberately one-way: Input may call it while updating
+  // recovery UI, so it must never call updateInputRecoveryUI itself.
+  syncInputGateUI() {
+    const gate = typeof Input !== 'undefined' ? Input.getEffectiveInputGate?.() : null;
+    const status = document.getElementById('controlStatus');
+    if (status && this.hasActiveControl()) {
+      const reasons = gate?.blockedReasons || [];
+      const label = gate?.allowed === false
+        ? (reasons.includes('recovery-failed') ? '输入恢复失败，暂不可操作'
+          : reasons.some((reason) => /reset|recovery/.test(reason)) ? '复位中，暂不可操作' : '暂不可操作')
+        : '已控制';
+      if (status.textContent !== label) status.textContent = label;
+    }
+    const snapshot = this.getChromeSnapshot();
+    const key = JSON.stringify(snapshot);
+    if (this._inputGateChromeKey !== key) {
+      this._inputGateChromeKey = key;
+      if (typeof ChromeLayout !== 'undefined') ChromeLayout.applyCapabilities?.(snapshot);
+    }
+  },
+
+  retryRecovery() {
+    if (document.hidden || this._pageLifecycleHidden) {
+      this.showRecoveryActions('foreground');
+      return;
+    }
+    if (!this.socket?.connected || !this.controlState.hostOnline) {
+      updateLoadingText('连接尚未就绪，请稍后重试或取消');
+      return;
+    }
+    if (this.hasActiveControl()) {
+      this.refresh({ reason: 'manual' });
+      return;
+    }
+    if (this.controlState.state !== 'FREE' || this.isControlResetBlocked()) {
+      updateLoadingText('控制暂不可用，请等待空闲后重试或取消');
+      return;
+    }
+    // A deliberate retry owns a new request, never a takeover. Automatic
+    // acquire attempts retain their original one-shot budget.
+    this._cancelControlAcquireIntent();
+    this._controlUserReleased = false;
+    this._relayHardRefreshCount = 0;
+    const sent = this.requestControl({ allowTakeover: false });
+    updateLoadingText(sent ? '正在请求控制权' : '控制暂不可用，请稍后重试或取消');
+  },
+
+  showRecoveryActions(stage) {
+    this._recoveryActionStage = stage;
+    const loading = document.getElementById('loading');
+    renderViewerChromeClass(loading, 'is-control-wait', this.waitingForControlRecovery() && !!this.hasPaintedFrame);
+    const setAction = (id, visible, action) => {
+      const button = document.getElementById(id);
+      if (!button) return;
+      button.hidden = !visible;
+      button.onclick = visible ? () => {
+        if (this._recoveryActionStage === stage && !this._superseded) action();
+      } : null;
+    };
+    setAction('recoveryRetryBtn', !!stage, () => this.retryRecovery());
+    setAction('recoveryCancelBtn', !!stage, () => this.disconnect({ logout: false }));
+    setAction('recoveryNetworkBtn', stage === 'exhausted', () => this._networkModalApi?.open());
+    if (!stage) return;
+    loading?.classList.remove('hidden');
+    const start = document.getElementById('startBtn');
+    if (start) start.style.display = 'none';
+    const startupControls = document.getElementById('startupWaitControls');
+    if (startupControls) startupControls.hidden = true;
+    const copy = {
+      foreground: '等待页面回到前台', control: '等待控制权',
+      negotiation: '正在协商连接', frame: '正在等待第一帧',
+      exhausted: '中继重连已停止，请重试或打开网络设置',
+    };
+    updateLoadingText(copy[stage] || '正在重新连接');
+  },
+
   STABLE_RECOVERY_RESET_MS: 5000,
   armStableRecoveryReset() {
     if (this._stableResetTimer) clearTimeout(this._stableResetTimer);
@@ -5309,7 +5428,7 @@ const WebRTC = {
       this._stableResetTimer = null;
       if (this.pc?.connectionState !== 'connected') return;
       this._reconnectAttempt = 0;
-      this._relayHardRefreshCount = 0;
+      if (this.hasPaintedFrame) this._relayHardRefreshCount = 0;
       this._mediaResumeSoftRecoverUsed = false;
       this._mediaResumeRefreshFallbackUsed = false;
     }, this.STABLE_RECOVERY_RESET_MS);
@@ -5389,6 +5508,7 @@ const WebRTC = {
     if (!this.hasPaintedFrame) {
       this.setUiPhase('media-pending', { reason: 'pc-connected' });
       updateLoadingText('正在等待第一帧');
+      if (!this.startupPending()) this.showRecoveryActions('frame');
     }
     // Stop tunnel relay if it was running (auto fallback case)
     if (this.tunnelRelayActive) {
@@ -5641,15 +5761,20 @@ const WebRTC = {
       && this.startupAllowed();
   },
 
-  cancelDataChannelWatchdog(retireChannel = true) {
-    // Teardown must also fence synchronous/queued channel-close callbacks.
-    // Open and unexpected connected-close only finish the phase timer.
-    if (retireChannel && this._inputChannelOwner) this._inputChannelOwner.retired = true;
+  clearDataChannelPhaseTimer() {
+    // Lease changes only affect negotiation. A live read-only channel still
+    // owns its open/message callbacks and any pending DC error recovery.
     const record = this._dataChannelWatchdog;
     if (record?.timer != null) clearTimeout(record.timer);
     this._dataChannelWatchdog = null;
     this._dataChannelWatchdogFailure = null;
     this._dcTimeout = null;
+  },
+
+  cancelDataChannelWatchdog(retireChannel = true) {
+    // Only teardown may retire the channel's synchronous/queued callbacks.
+    if (retireChannel && this._inputChannelOwner) this._inputChannelOwner.retired = true;
+    this.clearDataChannelPhaseTimer();
     if (this._dcReconnectTimer != null) clearTimeout(this._dcReconnectTimer);
     this._dcReconnectTimer = null;
   },
@@ -5684,8 +5809,7 @@ const WebRTC = {
   },
 
   startDataChannelWatchdog(channel) {
-    this.cancelDataChannelWatchdog();
-    this._dataChannelWatchdogFailure = null;
+    this.clearDataChannelPhaseTimer();
     if (!channel || channel.readyState === 'open') return;
     const now = this.dataChannelWatchdogNow();
     const phase = this.pc.connectionState === 'connected' || this.pc.remoteDescription ? 'channel-open' : 'negotiation';
@@ -5755,7 +5879,7 @@ const WebRTC = {
     });
     this.inputMoveChannel.bufferedAmountLowThreshold = 4 * 1024;
 
-    this.startDataChannelWatchdog(inputChannel);
+    if (this.hasActiveControl()) this.startDataChannelWatchdog(inputChannel);
     this.bindInputChannelCallbacks();
   },
 
@@ -6480,6 +6604,10 @@ if (this.tunnelLastObjectUrl) {
         !!this.pc, this.offerInProgress);
       return;
     }
+    if (!this._dataChannelWatchdog && this.inputChannel?.readyState !== 'open') this.startDataChannelWatchdog(this.inputChannel);
+    if (!this.startupPending()) this.showRecoveryActions('negotiation');
+    else if (this._startupEpisode?.state === 'slow') this.showSlowStartup();
+    else updateLoadingText('正在协商连接');
     this.offerInProgress = true;
     this._offerEpoch += 1;
     const epoch = this._offerEpoch;
@@ -7889,6 +8017,13 @@ if (this.tunnelLastObjectUrl) {
     return true;
   },
 
+  stopExhaustedRelayRecovery() {
+    if (typeof Diagnostic !== 'undefined') Diagnostic.autoSendFailure?.('relay-reconnect-exhausted');
+    this.updateNetworkUI('外网中继多次重连失败，请重试或切换网络模式。', 'danger');
+    this.showRecoveryActions('exhausted');
+    document.getElementById('loading')?.classList.remove('is-connecting');
+  },
+
   async refresh(options = {}) {
     if (!this.startupAllowed()) return;
     let reason = null;
@@ -7898,6 +8033,12 @@ if (this.tunnelLastObjectUrl) {
       reason = options.reason || null;
     }
     if (!this.canBeginRefresh(reason)) return;
+    const automaticRelayRefresh = this.networkMode === 'relay' && !this.startupPending()
+      && this.hasActiveControl() && Boolean(reason) && !String(reason).startsWith('manual');
+    if (automaticRelayRefresh && (Number(this._relayHardRefreshCount) || 0) >= 5) {
+      this.stopExhaustedRelayRecovery();
+      return;
+    }
     if (this._superseded) {
       return;
     }
@@ -7911,7 +8052,8 @@ if (this.tunnelLastObjectUrl) {
       this._rebuildingDc = false;
     }
     this._refreshReason = reason || null;
-    if (this._refreshReason === 'fresh-frame-timeout' && this.networkMode === 'relay') {
+    if (String(reason || '').startsWith('manual')) this._relayHardRefreshCount = 0;
+    if (automaticRelayRefresh) {
       this._relayHardRefreshCount = (Number(this._relayHardRefreshCount) || 0) + 1;
     }
     console.log('Refreshing WebRTC connection...', this._refreshReason || '');
@@ -8012,6 +8154,11 @@ if (this.tunnelLastObjectUrl) {
         // intent on that attempt so Host ack/generation tracking stays coherent.
         this.replayMediaActivityIntent('refresh-tunnel');
       }
+    } else if (!this.hasActiveControl()) {
+      this.createPeerConnection();
+      this.markRefreshSettled('waiting-control');
+      if (!this.startupPending()) this.showRecoveryActions(document.hidden || this._pageLifecycleHidden ? 'foreground' : 'control');
+      this.createOffer();
     } else {
       this.createPeerConnection();
       this.createOffer();
@@ -8121,6 +8268,11 @@ if (this.tunnelLastObjectUrl) {
     this.setUiPhase(this.startupPending() ? 'signaling' : 'disconnected', { reason });
     this._autoFailCount += 1;
 
+    if (this.networkMode === 'relay' && !this.startupPending() && this.hasActiveControl() && (Number(this._relayHardRefreshCount) || 0) >= 5) {
+      this.stopExhaustedRelayRecovery();
+      return;
+    }
+
     const hasTurn = this.hasTurnConfigured();
     const canRestartIce = this.pc
       && typeof this.pc.restartIce === 'function'
@@ -8196,19 +8348,6 @@ if (this.tunnelLastObjectUrl) {
     if (this._startupEpisode?.state !== 'slow') document.getElementById('loading').classList.add('is-connecting');
     document.body.classList.remove('stream-connected');
 
-    if (this.networkMode === 'relay' && (Number(this._relayHardRefreshCount) || 0) >= 5) {
-      if (this.startupPending()) this.retireStartupEpisode('relay-reconnect-exhausted', { cleanup: true });
-      console.warn('[RECOVERY] relay-reconnect-exhausted');
-      if (typeof Diagnostic !== 'undefined' && typeof Diagnostic.autoSendFailure === 'function') {
-        Diagnostic.autoSendFailure('relay-reconnect-exhausted');
-      }
-      this.updateNetworkUI('外网中继多次重连失败，请手动刷新或切换隧道中继。', 'danger');
-      updateLoadingText('中继重连已停止，请手动重试');
-      document.getElementById('loading')?.classList.remove('hidden');
-      document.getElementById('loading')?.classList.remove('is-connecting');
-      return;
-    }
-
     if (this._startupEpisode?.state === 'slow') this.showSlowStartup();
     const attempt = Number(this._reconnectAttempt) || 0;
     const delay = Math.min(1500 * (2 ** attempt), 15000);
@@ -8228,7 +8367,7 @@ if (this.tunnelLastObjectUrl) {
     }, delay);
   },
 
-  disconnect() {
+  disconnect({ logout = true } = {}) {
     this._startRequest = (this._startRequest || 0) + 1;
     this.retireStartupEpisode('manual-disconnect');
     this._signalingSession = null;
@@ -8236,6 +8375,7 @@ if (this.tunnelLastObjectUrl) {
     this.clearSignalingRecovery();
     this.stopPortSearch('disconnect');
     this.manualDisconnect = true;
+    this.showRecoveryActions(null);
     this.cancelDataChannelWatchdog();
     this.offerInProgress = false;
     this._offerEpoch += 1;
@@ -8280,7 +8420,13 @@ if (this.tunnelLastObjectUrl) {
     document.body.classList.remove('stream-connected');
     document.getElementById('loading')?.classList.remove('is-connecting');
     this.setUiPhase('disconnected', { reason: 'manual-disconnect' });
-    Auth.logout();
+    if (logout) Auth.logout();
+    else {
+      const start = document.getElementById('startBtn');
+      if (start) start.style.display = '';
+      document.getElementById('loading')?.classList.remove('hidden');
+      updateLoadingText('连接已取消，可以重新开始');
+    }
   },
 
   handleViewerSuperseded(payload = {}) {

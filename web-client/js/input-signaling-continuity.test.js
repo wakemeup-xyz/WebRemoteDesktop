@@ -2266,3 +2266,44 @@ test('integration I1: retained channel error recovery keeps its existing deadlin
   h.advance(1);
   assert.deepEqual(faults, ['dc-error']);
 });
+
+for (const [stage, label] of [['signal', '信令'], ['host', '主机'], ['control', '控制权']]) {
+  test(`initial ${stage} wait respects the total Start deadline without claiming a media timeout`, () => {
+    const h = startupFixture(), w = h.WebRTC;
+    w.controlState = { state: 'FREE', controller: false, hostOnline: stage !== 'host', lease: null };
+    w.socket.connected = stage !== 'signal';
+    const text = h.context.document.getElementById('loadingText');
+    h.advance(8000);
+    assert.equal(w._startupEpisode.state, 'slow');
+    assert.ok(text.textContent.includes(label), text.textContent);
+    h.advance(30001);
+    assert.equal(w._startupEpisode.state, 'slow');
+    assert.equal(w._dataChannelWatchdog == null, true);
+    h.advance(33999);
+    assert.equal(w._startupEpisode.state, 'failed');
+    assert.equal(w._startupEpisode.reason, `startup-${stage}-timeout`);
+    assert.ok(text.textContent.includes(label), text.textContent);
+    assert.equal(h.disconnected, 1);
+  });
+}
+
+test('initial negotiation loses its timer on revocation even when another viewer is pending', () => {
+  for (const stateChange of ['handoff', 'revoke']) {
+    const h = startupFixture(), w = h.WebRTC;
+    w.inputChannel.readyState = 'connecting';
+    w.startDataChannelWatchdog(w.inputChannel);
+    const previous = w._dataChannelWatchdog;
+    assert.equal(previous.phase, 'negotiation');
+    if (stateChange === 'handoff') {
+      w.handleControlState({ state: 'REVOKING', controller: false, pendingViewerId: 'other',
+        reason: 'lease-expired', leaseEpoch: 8, hostOnline: true });
+    } else {
+      w.freezeControl('control-revoked', false);
+    }
+    assert.equal(w._dataChannelWatchdog, null);
+    h.advance(31000);
+    w.checkDataChannelWatchdog(previous);
+    assert.equal(w.getDataChannelWatchdogSnapshot()?.timedOut === true, false);
+    assert.equal(w._startupEpisode.state, 'slow');
+  }
+});

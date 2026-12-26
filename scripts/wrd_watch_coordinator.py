@@ -25,11 +25,11 @@ import uuid
 if __package__:
     from .wrd_deadline import Deadline, run_owned_probe
     from .wrd_watch_runtime import WatchRuntime
-    from .wrd_entry_health import probe_layers, probe_result, _NoRedirectHandler
+    from .wrd_entry_health import ASSET_LAYERS, probe_layers, probe_result, _NoRedirectHandler
 else:
     from wrd_deadline import Deadline, run_owned_probe
     from wrd_watch_runtime import WatchRuntime
-    from wrd_entry_health import probe_layers, probe_result, _NoRedirectHandler
+    from wrd_entry_health import ASSET_LAYERS, probe_layers, probe_result, _NoRedirectHandler
 
 
 WATCHER_SCHEMA_VERSION = 3
@@ -198,13 +198,18 @@ class LayeredSampler:
         self.manifest_loader, self.passive_summary = manifest_loader, passive_summary
         self.proxy_mode = proxy_mode
         self.next_assets = now()
+        self.asset_offset = 0
 
     def __call__(self):
         started = self.now()
         deadline = Deadline(15, self.now)
         assets_due = started >= self.next_assets
         config = dict(self.config)
+        offset = self.asset_offset
         if assets_due:
+            # Keep both health checks first. Rotate the asset with first
+            # access to the remaining budget on each scheduled sample.
+            self.asset_offset = (offset + 1) % len(ASSET_LAYERS)
             # Fixed cadence: skip missed asset rounds, never enqueue catch-up work.
             self.next_assets += (int((started-self.next_assets)//300) + 1) * 300
             if self.manifest_loader:
@@ -226,7 +231,7 @@ class LayeredSampler:
             except Exception:
                 config['passive-runtime'] = None
         return {'probes': probe_layers(config, deadline=deadline, fetch=self.fetch,
-                                       now=self.now, include_assets=assets_due,
+                                       now=self.now, include_assets=assets_due, asset_offset=offset,
                                        proxy_mode=self.proxy_mode)}
 
 

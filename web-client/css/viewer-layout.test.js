@@ -3,6 +3,22 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
+test('mobile keeps connection and control status visible and recovery controls accessible', () => {
+  const css = fs.readFileSync(path.join(__dirname, 'viewer.css'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'viewer.html'), 'utf8');
+  assert.match(css, /fullscreen-active .input-recovery-notice\s*\{[^}]*var\(--touch-min\)/);
+  assert.match(css, /\[aria-busy="true"\] \+ \.input-recovery-actions #inputRecoveryControlBtn/);
+  assert.match(html, /id="terminalCloseBtn"[^>]*>结束共享终端/);
+  assert.match(css, /\.terminal-primary-btn\.danger\s*\{[^}]*background:/);
+  assert.match(css, /#statusBar > \.status,[\s\S]*?position:\s*sticky/);
+  assert.match(css, /#statusBar > \.control-status\s*\{\s*left:/);
+  for (const id of ['recoveryRetryBtn', 'recoveryCancelBtn', 'recoveryNetworkBtn']) {
+    assert.match(html, new RegExp(`id="${id}"[^>]*hidden`));
+  }
+  assert.match(css, /\.recovery-actions button\s*\{\s*min-height:\s*var\(--touch-min\)/);
+  assert.match(html, /id="terminalCloseDialog"[^>]*role="dialog"[^>]*aria-modal="true"/);
+});
+
 const css = fs.readFileSync(path.join(__dirname, 'viewer.css'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '..', 'viewer.html'), 'utf8');
 

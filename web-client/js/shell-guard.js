@@ -1,7 +1,9 @@
 (function installShellGuard(global) {
   const state = {
     coreInstalled: false,
+    coreFailed: false,
     authVerified: false,
+    authPending: true,
     queuedStart: false,
     startHandler: null,
     marks: [],
@@ -55,29 +57,42 @@
   }
   function applyAuthGate() {
     const start = element('startBtn');
-    if (start) start.disabled = !state.coreInstalled || !state.authVerified;
+    if (start) start.disabled = state.coreFailed;
+  }
+  function runQueuedStart() {
+    if (!state.queuedStart || !state.coreInstalled || !state.authVerified) return;
+    state.queuedStart = false;
+    return state.startHandler();
   }
   function setAuthCheck(check) {
     state.authVerified = check?.state === 'verified';
+    state.authPending = check?.state === 'unavailable' && check?.reason === 'superseded';
+    if (!state.authVerified && !state.authPending) {
+      state.queuedStart = false;
+      setText('登录验证暂不可用，请重试验证');
+    } else if (state.queuedStart && !state.authVerified) {
+      setText('正在验证登录…');
+    }
     applyAuthGate();
+    runQueuedStart();
   }
   function acknowledgeStartClick() {
     mark('start-click');
-    if (state.startHandler) {
-      if (!state.authVerified) {
-        state.queuedStart = false;
-        setText('登录验证暂不可用，请重试验证');
-        return false;
-      }
-      return state.startHandler();
+    if (state.coreFailed) return false;
+    if (!state.authVerified && !state.authPending) {
+      state.queuedStart = false;
+      setText('登录验证暂不可用，请重试验证');
+      return false;
     }
     state.queuedStart = true;
-    setText('正在加载必要资源…');
-    return undefined;
+    if (!state.coreInstalled) setText('正在加载必要资源…');
+    else if (!state.authVerified) setText('正在验证登录…');
+    return runQueuedStart();
   }
   function installCore(startHandler) {
     if (state.coreInstalled) return false;
     state.coreInstalled = true;
+    state.coreFailed = false;
     state.startHandler = startHandler;
     global.clearTimeout(deadline);
     mark('core-interactive');
@@ -87,15 +102,15 @@
     setCoreControlsDisabled(false);
     global.WebRTC?.syncChromeCapabilities?.();
     applyAuthGate();
-    if (state.queuedStart) {
-      state.queuedStart = false;
-      if (state.authVerified) startHandler();
-      else setText('登录验证暂不可用，请重试验证');
-    }
+    if (state.queuedStart && !state.authVerified) setText('正在验证登录…');
+    runQueuedStart();
     return true;
   }
   function failCore(reason) {
     if (state.coreInstalled) return;
+    state.queuedStart = false;
+    state.coreFailed = true;
+    applyAuthGate();
     mark('core-failed', reason);
     setText(reason || '页面资源加载失败');
     const retry = element('coreRetryBtn');

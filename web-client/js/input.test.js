@@ -2789,8 +2789,7 @@ test('real user releases preserve current observer eligibility while unmatched s
   const unmatched = observed.find(({ stage, meta }) => (
     stage === 'transport-send' && meta.accepted === true && meta.inputType === 'pointer' && meta.action === 'up'
   ));
-  assert.ok(unmatched);
-  assert.equal(unmatched.meta.incidentEligible, false);
+  assert.equal(unmatched, undefined, 'an untracked release is not sent');
 });
 
 test('desktop mouse and command input require the active lease and carry the v2 envelope', () => {
@@ -2866,7 +2865,7 @@ test('desktop pointerup cannot clear a pending mouse reset without a matching ap
   assert.equal(Input._pendingMouseReset, true);
   assert.equal(Input.acceptMouseAck({ status: 'duplicate', inputIds: ['reset-1'] }).status, 'duplicate');
   assert.equal(Input._pendingMouseReset, false);
-  assert.equal(socketEvents.length, 1, 'safety up may send but must not clear the barrier');
+  assert.equal(socketEvents.length, 0, 'untracked release must not send or clear the barrier');
 });
 
 test('touch lifecycle reset sends one mouse reset through Input ownership', () => {

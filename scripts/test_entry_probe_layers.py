@@ -104,6 +104,43 @@ class ProbeBoundariesTest(unittest.TestCase):
         rows = probe_layers(self.config, deadline=deadline, fetch=fetch, now=lambda: clock[0])
         self.assertEqual(calls, ['origin-health'])
         self.assertTrue(all(row['outcome'] == 'unknown' for row in rows))
+        self.assertEqual(rows[0]['reason'], 'deadline-exceeded')
+        for row in rows[1:-1]:
+            self.assertEqual(row['reason'], 'budget-exhausted')
+            self.assertEqual(row['timeoutMs'], 0)
+
+    def test_worker_failures_are_distinct_from_deadline_and_sanitized(self):
+        from unittest.mock import patch
+        for outcome, expected in [('timeout', 'deadline-exceeded'), ('spawn-failed', 'worker-failed'),
+                                  ('ok', 'invalid-response')]:
+            clock = [0]
+            def worker(command, **kwargs):
+                clock[0] += 0.125
+                return {'outcome': outcome, 'stdout': b'invalid', 'stderr': b'private'}
+            with patch('scripts.wrd_entry_health.run_owned_probe', side_effect=worker):
+                row = probe_layers(self.config, deadline=Deadline(15, lambda: clock[0]),
+                                   now=lambda: clock[0])[0]
+            self.assertEqual(row['reason'], expected)
+            self.assertEqual(row['outcome'], 'unknown')
+            self.assertEqual(row['elapsedMs'], 125)
+            self.assertNotIn('private', json.dumps(row))
+
+    def test_worker_reap_reserve_is_not_used_to_spawn_more_asset_probes(self):
+        from unittest.mock import patch
+        clock, layers = [0], []
+        def worker(command, **kwargs):
+            layer = command[command.index('--probe-worker')+1]
+            layers.append(layer)
+            if layer == 'formal-health':
+                clock[0] = 14.8
+                return {'outcome': 'timeout'}
+            return {'outcome': 'ok', 'stdout': b'{"outcome":"ok","reason":"ok"}'}
+        with patch('scripts.wrd_entry_health.run_owned_probe', side_effect=worker):
+            rows = probe_layers(self.config, deadline=Deadline(15, lambda: clock[0]), now=lambda: clock[0])
+        self.assertEqual(layers, ['origin-health', 'formal-health'])
+        self.assertEqual(rows[1]['reason'], 'deadline-exceeded')
+        self.assertEqual(rows[1]['elapsedMs'], 14800)
+        self.assertTrue(all(row['reason'] == 'budget-exhausted' for row in rows[2:5]))
 
     def test_owned_body_hang_and_dns_are_bounded_by_exact_deadline(self):
         from unittest.mock import patch
@@ -229,6 +266,31 @@ class ProductionSamplerTest(unittest.TestCase):
                                           'viewerCount': 1, 'relayViewerCount': 0,
                                           'mediaState': 'suspended', 'mediaStateAgeMs': 1200})
         self.assertNotIn('secret', json.dumps(row))
+
+    def test_rotation_preserves_health_priority_and_stable_results_on_slow_assets(self):
+        from scripts.wrd_watch_coordinator import LayeredSampler
+        from scripts.wrd_entry_health import LAYERS
+        clock, calls = [0], []
+        def fetch(layer, **kwargs):
+            calls.append(layer)
+            if layer.endswith('-health'):
+                return 200, b'{"status":"ok"}'
+            clock[0] += 15
+            return 200, b'late'
+        sample = LayeredSampler(ProbeBoundariesTest.config, now=lambda: clock[0], fetch=fetch)
+        for i, first in enumerate(('login-html', 'viewer-html', 'core-asset', 'login-html')):
+            clock[0] = i * 300
+            calls.clear()
+            rows = sample()['probes']
+            self.assertEqual([row['layer'] for row in rows], list(LAYERS))
+            self.assertEqual(calls, ['origin-health', 'formal-health', first])
+            for row in rows[2:5]:
+                self.assertEqual(row['outcome'], 'unknown')
+                self.assertEqual(row['reason'], 'deadline-exceeded' if row['layer'] == first else 'budget-exhausted')
+            clock[0] = i * 300 + 60
+            calls.clear()
+            sample()
+            self.assertEqual(calls, ['origin-health', 'formal-health'])
 
     def test_asset_300_health_60_cadence_skip_tick_and_no_recovery_on_asset_failure(self):
         from scripts.wrd_watch_coordinator import WatchCoordinator, LayeredSampler

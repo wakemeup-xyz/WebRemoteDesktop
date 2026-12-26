@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createViewerFreshnessRegistry } = require('./viewer-freshness');
 
-function fixture(staleAfterMs = 30000, activeRecoveryAfterMs = undefined) {
+function fixture(staleAfterMs = 30000, activeRecoveryAfterMs = undefined, recover = () => true) {
   let now = 0;
   const events = [];
   const snapshots = new Map();
@@ -19,7 +19,7 @@ function fixture(staleAfterMs = 30000, activeRecoveryAfterMs = undefined) {
     clearIntervalFn() {},
     onEvent: event => events.push(event),
     onSnapshot: (id, snapshot) => snapshots.set(id, snapshot),
-    onActiveStall: () => { recoveryCount += 1; return true; },
+    onActiveStall: () => { recoveryCount += 1; return recover(); },
     onStale: () => { releaseCount += 1; return true; },
   });
   return {
@@ -106,6 +106,44 @@ test('active stall records recovery then releases only after a second bounded wi
     'media_stalled', 'media_stall_recovery_requested', 'session_stale_detected', 'slot_released',
   ]);
   assert.equal(h.releaseCount, 1);
+});
+
+for (const [expected, recover, label = expected] of [
+  ['not-sent', () => false],
+  ['no-lease', () => 'no-lease'],
+  ['callback-error', () => { throw new Error('private'); }],
+  ['not-sent', () => 'private', 'unknown callback value'],
+]) {
+  test(`skipped recovery (${label}) does not claim a keyframe or block cleanup`, () => {
+    const h = fixture(30000, 60000, recover);
+    h.registry.observeStats('viewer-a', { decodedDelta: 1 });
+    h.advance(30000);
+    h.advance(60000);
+    h.advance(1000);
+    assert.equal(h.recoveryCount, 1);
+    assert.equal(h.registry.get('viewer-a').activeRecoveryRequested, false);
+    assert.equal(h.events.at(-1).event, 'media_stall_recovery_skipped');
+    assert.equal(h.events.at(-1).meta.reason, expected);
+    assert.equal(JSON.stringify(h.events).includes('private'), false);
+    h.advance(29000);
+    assert.equal(h.releaseCount, 1);
+    assert.equal(h.events.some(e => e.event === 'media_stall_recovery_requested'), false);
+  });
+}
+
+test('only a new decode closes a recorded recovery episode, once', () => {
+  const h = fixture(30000, 60000);
+  h.registry.observeStats('viewer-a', { decodedDelta: 1 });
+  h.advance(30000);
+  h.advance(60000);
+  assert.equal(h.registry.get('viewer-a').activeRecoveryRequested, true);
+  h.registry.observeStats('viewer-a', { decodedDelta: 0, receivedDelta: 1 });
+  assert.equal(h.events.at(-1).event, 'media_stall_recovery_requested');
+  h.registry.observeStats('viewer-a', { decodedDelta: 1 });
+  h.registry.observeStats('viewer-a', { decodedDelta: 1 });
+  assert.equal(h.events.filter(e => e.event === 'media_stall_decode_resumed').length, 1);
+  assert.equal(h.events.at(-1).meta.activeRecoveryRequested, true);
+  assert.equal(h.registry.get('viewer-a').activeRecoveryRequested, false);
 });
 
 test('active recovery window starts when a resumed session is first observed stalled', () => {
