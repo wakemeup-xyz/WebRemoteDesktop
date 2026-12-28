@@ -13,6 +13,7 @@ from scripts.wrd_watch_coordinator import (
     notify_status,
     load_state,
     OwnedWatchLock,
+    append_bounded_log_line,
     watcher_source_fingerprint,
 )
 from scripts.wrd_watch_runtime import WatchRuntime
@@ -169,6 +170,35 @@ class CoordinatorTest(unittest.TestCase):
         process = Notification()
         self.assertEqual(notify_status("budget-exhausted", popen=lambda *a, **kw: process), "timeout")
         self.assertTrue(process.killed)
+
+    def test_append_bounded_log_line_rotates_and_caps_backups(self):
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "wrd-fixed-watch.log"
+            append_bounded_log_line(log_path, "a" * 20, max_bytes=30, backup_count=2)
+            self.assertTrue(log_path.exists())
+            self.assertFalse(log_path.with_name("wrd-fixed-watch.log.1").exists())
+
+            # 21 + 21 > 30 -> rotates "a" to .1 before writing "b"
+            append_bounded_log_line(log_path, "b" * 20, max_bytes=30, backup_count=2)
+            self.assertEqual(log_path.read_text().strip(), "b" * 20)
+            self.assertEqual(log_path.with_name("wrd-fixed-watch.log.1").read_text().strip(), "a" * 20)
+
+            # Rotate three more times -> .1 has "d", .2 has "c", .3 must not exist
+            append_bounded_log_line(log_path, "c" * 20, max_bytes=30, backup_count=2)
+            append_bounded_log_line(log_path, "d" * 35, max_bytes=30, backup_count=2)
+            append_bounded_log_line(log_path, "e" * 35, max_bytes=30, backup_count=2)
+            self.assertEqual(log_path.read_text().strip(), "e" * 35)
+            self.assertEqual(log_path.with_name("wrd-fixed-watch.log.1").read_text().strip(), "d" * 35)
+            self.assertEqual(log_path.with_name("wrd-fixed-watch.log.2").read_text().strip(), "c" * 20)
+            self.assertFalse(log_path.with_name("wrd-fixed-watch.log.3").exists())
+
+    def test_append_bounded_log_line_zero_backups_truncates_without_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "wrd-fixed-watch.log"
+            append_bounded_log_line(log_path, "x" * 40, max_bytes=20, backup_count=0)
+            append_bounded_log_line(log_path, "y" * 10, max_bytes=20, backup_count=0)
+            self.assertEqual(log_path.read_text().strip(), "y" * 10)
+            self.assertFalse(log_path.with_name("wrd-fixed-watch.log.1").exists())
 
 
 if __name__ == "__main__":

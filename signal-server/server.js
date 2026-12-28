@@ -21,7 +21,7 @@ const {
   loadWebAssetManifest,
   createWebAssetMiddleware,
 } = require('./lib/web-assets');
-const { buildWebClient } = require('./scripts/build-web-client');
+const { buildWebClient, stopBuildService } = require('./scripts/build-web-client');
 const { readBearerToken, verifyAccessToken } = require('./lib/auth');
 const {
   setupSignaling,
@@ -549,10 +549,16 @@ async function startServerFromSource(options = {}) {
   const projectRoot = path.join(__dirname, '..');
   const build = options.buildWebClient || buildWebClient;
   const start = options.startServer || startServer;
-  await build({
-    sourceDir: path.join(projectRoot, 'web-client'),
-    outDir: path.join(projectRoot, 'web-client', 'dist'),
-  });
+  try {
+    await build({
+      sourceDir: path.join(projectRoot, 'web-client'),
+      outDir: path.join(projectRoot, 'web-client', 'dist'),
+    });
+  } finally {
+    if (!options.buildWebClient) {
+      await (options.stopBuildService || stopBuildService)();
+    }
+  }
   return start(options.serverOptions || {});
 }
 

@@ -33,6 +33,50 @@ else:
 
 
 WATCHER_SCHEMA_VERSION = 3
+DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 3
+
+
+def _parse_bounded_int_env(name, default, *, minimum=0):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def append_bounded_log_line(
+    log_path: Path,
+    line: str,
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
+) -> None:
+    """Append one JSONL record while keeping the watch log bounded."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = f"{line}\n"
+    payload_bytes = len(payload.encode("utf-8"))
+    if max_bytes > 0:
+        try:
+            if log_path.exists():
+                current_size = log_path.stat().st_size
+                if current_size > 0 and current_size + payload_bytes > max_bytes:
+                    if backup_count > 0:
+                        for index in range(backup_count - 1, 0, -1):
+                            src = log_path.with_name(f"{log_path.name}.{index}")
+                            dst = log_path.with_name(f"{log_path.name}.{index + 1}")
+                            if src.exists():
+                                os.replace(src, dst)
+                        os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
+                    else:
+                        log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(payload)
 _SOURCE_FILES = (
     Path(__file__),
     Path(__file__).with_name("wrd_watch_runtime.py"),
@@ -441,9 +485,18 @@ def main(argv=None):
                       "restartActor": "watch-coordinator" if snapshot.get("operation") else None,
                       "decisionId": (snapshot.get("operation") or {}).get("id"),
                       "operationState": (snapshot.get("operation") or {}).get("state")}
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a") as stream:
-                stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+            log_max_bytes = _parse_bounded_int_env(
+                "WRD_FIXED_WATCH_LOG_MAX_BYTES", DEFAULT_LOG_MAX_BYTES, minimum=1,
+            )
+            log_backup_count = _parse_bounded_int_env(
+                "WRD_FIXED_WATCH_LOG_BACKUP_COUNT", DEFAULT_LOG_BACKUP_COUNT, minimum=0,
+            )
+            append_bounded_log_line(
+                log_path,
+                json.dumps(record, separators=(",", ":")),
+                max_bytes=log_max_bytes,
+                backup_count=log_backup_count,
+            )
             if snapshot.get("status") != last_notified:
                 notify_status(snapshot.get("status"))
                 last_notified = snapshot.get("status")

@@ -249,6 +249,12 @@ async function buildWebClient({ sourceDir, outDir, now = Date.now, retention = D
   }
 }
 
+async function stopBuildService() {
+  if (typeof esbuild.stop === 'function') {
+    await esbuild.stop();
+  }
+}
+
 if (require.main === module) {
   const projectRoot = path.join(__dirname, '..', '..');
   buildWebClient({
@@ -257,7 +263,7 @@ if (require.main === module) {
   }).catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
-  });
+  }).finally(() => stopBuildService());
 }
 
-module.exports = { buildWebClient, digest, replaceBlock };
+module.exports = { buildWebClient, digest, replaceBlock, stopBuildService };

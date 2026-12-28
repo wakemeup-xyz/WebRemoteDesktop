@@ -220,6 +220,15 @@ try:
 except Exception as e:
     logger.warning(f"Failed to patch aioice Transaction.__retry: {e}")
 
+# Monkey-patch aioice Connection / TurnTransport teardown to prevent 50Hz spin
+# loops on trickle-ICE close and leaked TURN waiter tasks.
+try:
+    from aioice_cleanup_patch import install_aioice_cleanup_patches
+    _aioice_cleanup_status = install_aioice_cleanup_patches()
+    logger.info("Patched aioice cleanup lifecycle: %s", _aioice_cleanup_status)
+except Exception as e:
+    logger.warning(f"Failed to patch aioice cleanup lifecycle: {e}")
+
 # Configuration
 SERVER_URL = os.environ.get('SERVER_URL', "http://127.0.0.1:8080")
 HOST_SHARED_SECRET = os.environ.get('HOST_SHARED_SECRET') or os.environ.get('HOST_PASSWORD', '')

@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const { buildWebClient } = require('../scripts/build-web-client');
+const { buildWebClient, stopBuildService } = require('../scripts/build-web-client');
 
 function copySourceFixture(t) {
   const source = path.resolve(__dirname, '../../web-client');
@@ -193,4 +193,31 @@ test('temporary login build delivers one local bundle with a working bounded for
   assert.deepEqual(tokens, [['wrd_token', 'fixture-token']]);
   assert.equal(context.window.location.href, 'viewer.html');
   assert.equal(button.disabled, false);
+});
+
+test('stopBuildService is exported and startServerFromSource stops esbuild after default build', async () => {
+  assert.equal(typeof stopBuildService, 'function');
+  const buildModule = require('../scripts/build-web-client');
+  const originalBuild = buildModule.buildWebClient;
+  const serverPath = require.resolve('../server');
+  const originalCache = require.cache[serverPath];
+  const calls = [];
+
+  buildModule.buildWebClient = async () => {
+    calls.push('build');
+    return { buildId: 'fixture' };
+  };
+  delete require.cache[serverPath];
+  try {
+    const { startServerFromSource } = require('../server');
+    await startServerFromSource({
+      stopBuildService: async () => { calls.push('stop'); },
+      startServer: () => { calls.push('start'); return { ok: true }; },
+    });
+    assert.deepEqual(calls, ['build', 'stop', 'start']);
+  } finally {
+    buildModule.buildWebClient = originalBuild;
+    if (originalCache) require.cache[serverPath] = originalCache;
+    else delete require.cache[serverPath];
+  }
 });
