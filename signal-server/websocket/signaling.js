@@ -639,8 +639,15 @@ function setupSignaling(io, options = {}) {
     onStale({ viewerId, reason }) {
       const viewer = connections.viewers.get(viewerId);
       if (!viewer || !isActiveViewerSocket(viewer)) return false;
-      const removed = removeDesktopViewer(viewer, reason === 'active-no-fresh-frame'
-        ? 'active-media-stale' : 'media-stale');
+      const normalizedReason = reason === 'active-no-fresh-frame'
+        ? 'active-media-stale' : 'media-stale';
+      try {
+        viewer.emit('viewer-session-expired', {
+          reason: normalizedReason,
+          ts: Date.now(),
+        });
+      } catch (_error) {}
+      const removed = removeDesktopViewer(viewer, normalizedReason);
       if (!removed) return false;
       try { viewer.disconnect(true); } catch (_error) {}
       return true;
@@ -1124,16 +1131,23 @@ function setupSignaling(io, options = {}) {
   function supersedeOtherDesktopViewers(incoming) {
     const others = [...connections.viewers.entries()].filter(([id]) => id !== incoming.id);
     for (const [id, other] of others) {
+      const sameSession = Boolean(
+        incoming._wrdViewerSessionId
+        && other._wrdViewerSessionId === incoming._wrdViewerSessionId
+        && incoming.user?.sub
+        && other.user?.sub === incoming.user.sub,
+      );
       try {
         other.emit('viewer-superseded', {
-          reason: 'single-desktop-viewer',
+          reason: sameSession ? 'same-session-replaced' : 'single-desktop-viewer',
           bySocketId: incoming.id,
+          sameSession,
           ts: Date.now(),
         });
       } catch (_e) {
         // Best-effort notify; transport close is the fallback.
       }
-      console.log(`[VIEWER] supersede desktop viewer old=${id} by=${incoming.id}`);
+      console.log(`[VIEWER] supersede desktop viewer old=${id} by=${incoming.id} sameSession=${sameSession}`);
       removeDesktopViewer(other, 'viewer-superseded');
       try {
         other.disconnect(true);

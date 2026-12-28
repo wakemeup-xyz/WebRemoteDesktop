@@ -494,6 +494,7 @@ const WebRTC = {
   reconnectTimer: null,
   manualDisconnect: false,
   _superseded: false,
+  _supersededReason: null,
   _refreshing: false,
   _refreshDcWaitTimer: null,
   _refreshReason: null,
@@ -4235,6 +4236,10 @@ const WebRTC = {
           Promise.resolve(Diagnostic.autoSendFailure?.('signal-connect-error')).catch(() => {});
         }
       } catch (_) {}
+      if (failure?.failureClass === 'auth-invalid' || failure?.failureClass === 'auth-required') {
+        this.handleViewerSuperseded({ reason: failure.failureClass }, { preserveSignalingSession: true });
+        return;
+      }
       this.scheduleSignalingRecovery('signal-connect-error');
     });
 
@@ -4356,6 +4361,10 @@ const WebRTC = {
 
     onCurrentSocket('viewer-superseded', (data) => {
       this.handleViewerSuperseded(data || {});
+    });
+
+    onCurrentSocket('viewer-session-expired', (data) => {
+      this.handleViewerSuperseded({ reason: 'session-expired', ...(data || {}) });
     });
 
     onCurrentSocket('disconnect', (reason) => {
@@ -8429,15 +8438,18 @@ if (this.tunnelLastObjectUrl) {
     }
   },
 
-  handleViewerSuperseded(payload = {}) {
+  handleViewerSuperseded(payload = {}, options = {}) {
     this._startRequest = (this._startRequest || 0) + 1;
     this.retireStartupEpisode('viewer-superseded', { retainReclaimConfig: true });
     if (this._superseded) {
       return;
     }
     console.warn('[VIEWER] superseded', payload?.reason || 'unknown', payload?.bySocketId || '');
-    this._signalingSession = null;
+    if (!options?.preserveSignalingSession) {
+      this._signalingSession = null;
+    }
     this._superseded = true;
+    this._supersededReason = payload?.reason || null;
     this.manualDisconnect = true;
     this.cancelDataChannelWatchdog();
     this.offerInProgress = false;
@@ -8525,8 +8537,59 @@ if (this.tunnelLastObjectUrl) {
     this.showSupersededUI(payload);
   },
 
-  showSupersededUI(_payload = {}) {
+  describeSupersededOverlay(payload = {}) {
+    const reason = payload?.reason || '';
+    if (reason === 'active-media-stale' || reason === 'media-stale' || reason === 'session-expired') {
+      return {
+        title: '长时间未收到新画面，连接已自动断开。',
+        hint: '服务端已释放空闲或停滞会话。如需继续使用，请点击下方按钮重新连接，连接后再点击「请求控制」。',
+        buttonText: '重新连接',
+      };
+    }
+    if (reason === 'explicit-reconnect-required') {
+      return {
+        title: '会话授权已失效，需要重新确认连接。',
+        hint: '可能因服务重启、断线超出恢复窗口或已发起新连接导致。请点击下方按钮重新连接。',
+        buttonText: '重新连接',
+      };
+    }
+    if (reason === 'same-session-replaced') {
+      return {
+        title: '本窗口已建立新的连接，旧连接已关闭。',
+        hint: '如需在当前页面恢复桌面，请点击下方按钮重新连接。',
+        buttonText: '在此页重新连接',
+      };
+    }
+    if (reason === 'server-kick') {
+      return {
+        title: '服务端已断开当前连接。',
+        hint: '如需继续使用，请点击下方按钮重新连接，连接后再点击「请求控制」。',
+        buttonText: '重新连接',
+      };
+    }
+    if (reason === 'auth-invalid' || reason === 'auth-required') {
+      return {
+        title: '登录状态已过期，请重新登录。',
+        hint: '本地登录凭据已失效，自动重连已停止。请重新登录后再连接桌面。',
+        buttonText: '重新登录',
+      };
+    }
+    return {
+      title: '桌面已在其他窗口打开，本页已断开。',
+      hint: '控制权不会自动转移。重新连接后如需操作，请再次点击「请求控制」。',
+      buttonText: '在此页重新连接',
+    };
+  },
+
+  showSupersededUI(payload = {}) {
     const overlay = document.getElementById('viewerSupersededOverlay');
+    const copy = this.describeSupersededOverlay(payload);
+    const titleEl = document.getElementById('viewerSupersededTitle');
+    if (titleEl) titleEl.textContent = copy.title;
+    const hintEl = document.getElementById('viewerSupersededHint');
+    if (hintEl) hintEl.textContent = copy.hint;
+    const buttonEl = document.getElementById('reclaimDesktopSessionBtn');
+    if (buttonEl) buttonEl.textContent = copy.buttonText;
     if (overlay) {
       overlay.classList.remove('hidden');
       overlay.hidden = false;
@@ -8534,6 +8597,7 @@ if (this.tunnelLastObjectUrl) {
   },
 
   hideSupersededUI() {
+    this._supersededReason = null;
     const overlay = document.getElementById('viewerSupersededOverlay');
     if (overlay) {
       overlay.classList.add('hidden');
@@ -8548,6 +8612,12 @@ if (this.tunnelLastObjectUrl) {
   },
 
   async reclaimDesktopSessionOnce() {
+    if (this._supersededReason === 'auth-invalid' || this._supersededReason === 'auth-required') {
+      if (typeof Auth !== 'undefined' && typeof Auth.logout === 'function') {
+        Auth.logout();
+      }
+      return false;
+    }
     const previousEpisode = this._startupEpisode;
     let episode;
     try {

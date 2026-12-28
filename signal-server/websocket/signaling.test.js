@@ -3258,6 +3258,81 @@ test('active media stall requests a current-attempt keyframe before any release'
   assert.equal(viewer.disconnected, false);
 });
 
+test('onStale active-media-stale emits viewer-session-expired before disconnect', () => {
+  resetConnections();
+  const io = makeIo();
+  const { DesktopControlLease } = require('../lib/desktop-control-lease');
+  let now = 0;
+  let tick = null;
+  setupSignaling(io, {
+    now: () => now,
+    config: { viewerMediaStaleMs: 30000 },
+    desktopControlLease: new DesktopControlLease({ now: () => now,
+      makeLeaseId: () => 'lease-active-stale-expire', expiresAfterMs: 1000000 }),
+    logger: { log() {}, warn() {}, info() {}, error() {} },
+    structuredLogger: { info() {} },
+    recentEventStore: { append() {} },
+    scheduler: { setTimeout, clearTimeout },
+    viewerFreshnessScheduler: {
+      setInterval(fn) { tick = fn; return { unref() {} }; },
+      clearInterval() {},
+    },
+  });
+  const host = new FakeSocket('stale-expire-host', 'host');
+  const viewer = new FakeSocket('stale-expire-viewer', 'viewer');
+  host.handshake.auth.inputProtocolVersion = viewer.handshake.auth.inputProtocolVersion = 2;
+  io.connect(host); io.connect(viewer);
+  const grant = grantActiveLease(io, host, viewer, 'stale-expire-grant');
+  viewer.trigger('connection-attempt-bind', {
+    schemaVersion: 1, connectionAttemptId: 'stale-expire-attempt', connectionAttemptSequence: 1,
+    leaseId: grant.leaseId, leaseEpoch: grant.leaseEpoch,
+  });
+  viewer.trigger('media-activity-change', {
+    schemaVersion: 1, state: 'active', reasons: [], generation: 1,
+    connectionAttemptId: 'stale-expire-attempt', leaseId: grant.leaseId, leaseEpoch: grant.leaseEpoch,
+  });
+  viewer.trigger('viewer-stats', {
+    connectionAttemptId: 'stale-expire-attempt', connectionAttemptSequence: 1, generation: 1,
+    decodedDelta: 1, receivedDelta: 1,
+  });
+  now = 30000;
+  tick();
+  now = 270000;
+  tick();
+  now = 300000;
+  tick();
+  assert.equal(viewer.disconnected, true);
+  assert.ok(viewer.sent.some((entry) => entry.event === 'viewer-session-expired'
+    && entry.data?.reason === 'active-media-stale'));
+});
+
+test('same-session replacement emits same-session-replaced while different session emits single-desktop-viewer', () => {
+  resetConnections();
+  const io = makeIo();
+  setupSignaling(io);
+  const a = new FakeSocket('same-a', 'viewer');
+  a.handshake.auth.viewerSessionId = 'session-same-0001';
+  a.user = { sub: 'viewer-user', role: 'viewer' };
+  const b = new FakeSocket('same-b', 'viewer');
+  b.handshake.auth.viewerSessionId = 'session-same-0001';
+  b.user = { sub: 'viewer-user', role: 'viewer' };
+  io.connect(a);
+  io.connectManual(b);
+  assert.ok(a.sent.some((entry) => entry.event === 'viewer-superseded'
+    && entry.data?.reason === 'same-session-replaced'
+    && entry.data?.sameSession === true
+    && entry.data?.bySocketId === 'same-b'));
+
+  const c = new FakeSocket('diff-c', 'viewer');
+  c.handshake.auth.viewerSessionId = 'session-other-0002';
+  c.user = { sub: 'viewer-user', role: 'viewer' };
+  io.connectManual(c);
+  assert.ok(b.sent.some((entry) => entry.event === 'viewer-superseded'
+    && entry.data?.reason === 'single-desktop-viewer'
+    && entry.data?.sameSession === false
+    && entry.data?.bySocketId === 'diff-c'));
+});
+
 function mediaRejectionRouteFixture() {
   resetConnections();
   const io = makeIo();

@@ -199,7 +199,15 @@ test('actual open Engine auth rejection is classified safely and never selects f
     const failure = f.rtc.getSignalingFailureSnapshot();
     assert.equal(failure.failureClass, classification); assert.equal(failure.engineState, 'closed');
     assert.equal(failure.fallbackSelected, false); assert.equal(f.rtc._signalingSession.preferPolling, false);
-    assert.equal(JSON.stringify(failure).includes('CANARY'), false); f.dispose();
+    assert.equal(JSON.stringify(failure).includes('CANARY'), false);
+    if (classification === 'auth-required' || classification === 'auth-invalid') {
+      assert.equal(f.recoveries.length, 0);
+      assert.equal(f.rtc._superseded, true);
+    } else {
+      assert.equal(f.recoveries.length, 1);
+      assert.equal(f.rtc._superseded, false);
+    }
+    f.dispose();
   }
 });
 

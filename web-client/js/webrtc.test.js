@@ -9815,3 +9815,83 @@ test('cancel recovery restores start without logging out', () => {
   assert.equal(logout, 0); assert.equal(context.document.getElementById('startBtn').style.display, '');
   assert.match(context.document.getElementById('loadingText').textContent, /已取消/);
 });
+
+test('superseded overlay distinguishes stale expiry, admission rejection, same-session replace, server kick, and other window', async () => {
+  const cases = [
+    {
+      event: 'viewer-session-expired',
+      payload: { reason: 'active-media-stale' },
+      title: '长时间未收到新画面，连接已自动断开。',
+      buttonText: '重新连接',
+    },
+    {
+      event: 'viewer-admission-rejected',
+      payload: { reason: 'explicit-reconnect-required' },
+      title: '会话授权已失效，需要重新确认连接。',
+      buttonText: '重新连接',
+    },
+    {
+      event: 'viewer-superseded',
+      payload: { reason: 'same-session-replaced', sameSession: true },
+      title: '本窗口已建立新的连接，旧连接已关闭。',
+      buttonText: '在此页重新连接',
+    },
+    {
+      event: 'disconnect',
+      payload: 'io server disconnect',
+      title: '服务端已断开当前连接。',
+      buttonText: '重新连接',
+    },
+    {
+      event: 'viewer-superseded',
+      payload: { reason: 'single-desktop-viewer', sameSession: false },
+      title: '桌面已在其他窗口打开，本页已断开。',
+      buttonText: '在此页重新连接',
+    },
+  ];
+  for (const item of cases) {
+    const h = admissionViewerFixture();
+    await h.WebRTC.startViewer(h.controller);
+    const socket = h.sockets[0];
+    socket.connected = true;
+    const titleEl = h.context.document.getElementById('viewerSupersededTitle');
+    const hintEl = h.context.document.getElementById('viewerSupersededHint');
+    const buttonEl = h.context.document.getElementById('reclaimDesktopSessionBtn');
+    socket.trigger(item.event, item.payload);
+    assert.equal(socket.reconnectEnabled, false, `${item.event} must stop reconnect`);
+    assert.equal(h.WebRTC.manualDisconnect, true);
+    assert.equal(h.context.document.getElementById('viewerSupersededOverlay').hidden, false);
+    assert.equal(titleEl.textContent, item.title);
+    assert.equal(buttonEl.textContent, item.buttonText);
+    assert.ok(hintEl.textContent.length > 0);
+    if (item.payload?.reason === 'single-desktop-viewer') {
+      assert.match(titleEl.textContent, /其他窗口/);
+    } else {
+      assert.doesNotMatch(titleEl.textContent, /其他窗口/);
+    }
+  }
+});
+
+test('connect_error auth-invalid and auth-required stop reconnect loop and prompt logout on reclaim', async () => {
+  for (const message of ['Invalid token', 'Authentication required']) {
+    const h = admissionViewerFixture();
+    let logouts = 0;
+    h.context.Auth.logout = () => { logouts += 1; };
+    await h.WebRTC.startViewer(h.controller);
+    const socket = h.sockets[0];
+    h.WebRTC.scheduleSignalingRecovery('network-online');
+    socket.trigger('connect_error', { message });
+    assert.equal(socket.reconnectEnabled, false);
+    assert.equal(h.WebRTC._superseded, true);
+    assert.equal(h.WebRTC.manualDisconnect, true);
+    assert.equal(h.WebRTC._signalRecoveryTimer, null);
+    assert.equal(h.context.document.getElementById('viewerSupersededOverlay').hidden, false);
+    assert.equal(h.context.document.getElementById('viewerSupersededTitle').textContent, '登录状态已过期，请重新登录。');
+    assert.equal(h.context.document.getElementById('reclaimDesktopSessionBtn').textContent, '重新登录');
+    const requestsBefore = h.requests.length;
+    const reclaimed = await h.WebRTC.reclaimDesktopSession();
+    assert.equal(reclaimed, false);
+    assert.equal(logouts, 1);
+    assert.equal(h.requests.length, requestsBefore, 'expired auth must not request viewer admission');
+  }
+});
