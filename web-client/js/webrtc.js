@@ -3196,7 +3196,7 @@ const WebRTC = {
     const result = await fetchJsonWithin(`${base}/api/auth/viewer-admission`, {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ viewerSessionId: this.resolveViewerSessionId(), ...(initialPolicy ? { initialPolicy } : {}) }),
-    }, { timeoutMs: 5000 });
+    }, { timeoutMs: this.resolveOpeningTimeoutMs() });
     if (!this.startupAllowed(episode) || sequence !== this._explicitAdmissionSequence || Auth.getToken() !== token
         || Auth.getGeneration?.() !== authGeneration || Auth.isVerified?.() !== true
         || this.readInitialAdmissionPolicy() !== initialPolicy || this.readProofAdmission()) {
@@ -3209,6 +3209,34 @@ const WebRTC = {
   },
 
   signalingConnectBudgetMs: 5000,
+  publicSignalingConnectBudgetMs: 10000,
+  isPublicTunnelOrigin() {
+    if (!this.isPublicOrigin()) return false;
+    let hostname = String(window.location?.hostname || '').toLowerCase();
+    if (!hostname) {
+      const origin = String(window.location?.origin || '').toLowerCase();
+      const match = origin.match(/^[a-z]+:\/\/([^/:?#]+)/);
+      hostname = match ? match[1] : '';
+    }
+    // Exclude bare single-label fixture hosts (e.g. http://fixture) and
+    // RFC 2606 non-routable synthetic hosts (e.g. offline.invalid).
+    return hostname.includes('.') && !hostname.endsWith('.invalid');
+  },
+  resolveOpeningTimeoutMs(explicitBudget = null) {
+    if (explicitBudget != null && explicitBudget !== ''
+        && Number.isFinite(Number(explicitBudget)) && Number(explicitBudget) > 0) {
+      return Number(explicitBudget);
+    }
+    const configured = Number(this.signalingConnectBudgetMs);
+    if (Number.isFinite(configured) && configured > 0 && configured !== 5000) {
+      return configured;
+    }
+    const publicBudget = Number(this.publicSignalingConnectBudgetMs);
+    if (this.isPublicTunnelOrigin() && Number.isFinite(publicBudget) && publicBudget > 0) {
+      return publicBudget;
+    }
+    return 5000;
+  },
   // A single opening WebSocket timeout may indicate a blocked path, but it
   // must not pin every later reconnect to polling for the lifetime of the
   // viewer session. Keep the fallback long enough for the next bounded retry,
@@ -3417,9 +3445,7 @@ const WebRTC = {
   buildSignalingSocketOptions({ token, reconnection = true, allowPolling = true } = {}) {
     const transports = this.resolveSignalingTransports({ allowPolling });
     const proofAdmission = this.readProofAdmission();
-    const timeout = Number(this.signalingConnectBudgetMs) > 0
-      ? Number(this.signalingConnectBudgetMs)
-      : 5000;
+    const timeout = this.resolveOpeningTimeoutMs();
     return {
       auth: {
         token,
@@ -3453,12 +3479,7 @@ const WebRTC = {
     const list = Array.isArray(transports) && transports.length
       ? transports.slice()
       : this.resolveSignalingTransports();
-    const rawBudget = budgetMs == null || budgetMs === ''
-      ? this.signalingConnectBudgetMs
-      : budgetMs;
-    const budget = Number.isFinite(Number(rawBudget)) && Number(rawBudget) > 0
-      ? Number(rawBudget)
-      : 5000;
+    const budget = this.resolveOpeningTimeoutMs(budgetMs);
     let used = null;
     let connectedAt = null;
     let failedAt = null;

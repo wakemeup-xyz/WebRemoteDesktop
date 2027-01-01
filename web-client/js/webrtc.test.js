@@ -9895,3 +9895,43 @@ test('connect_error auth-invalid and auth-required stop reconnect loop and promp
     assert.equal(h.requests.length, requestsBefore, 'expired auth must not request viewer admission');
   }
 });
+
+test('opening signaling and admission timeouts stay 5000ms on loopback/invalid hosts and widen to 10000ms on public tunnel origins', async () => {
+  const local = loadWebRTC({
+    window: { location: { origin: 'http://127.0.0.1:8080', hostname: '127.0.0.1' }, RTCRtpReceiver: null },
+  });
+  assert.equal(local.WebRTC.resolveOpeningTimeoutMs(), 5000);
+  assert.equal(local.WebRTC.buildSignalingSocketOptions({ token: 't' }).timeout, 5000);
+
+  const synthetic = loadWebRTC({
+    window: { location: { origin: 'https://offline.invalid', hostname: 'offline.invalid' }, RTCRtpReceiver: null },
+  });
+  assert.equal(synthetic.WebRTC.resolveOpeningTimeoutMs(), 5000);
+  assert.equal(synthetic.WebRTC.buildSignalingSocketOptions({ token: 't' }).timeout, 5000);
+
+  const seenAdmissionTimeouts = [];
+  const origAbort = global.AbortController;
+  const pub = loadWebRTC({
+    window: { location: { origin: 'https://link.stockhub.wiki', hostname: 'link.stockhub.wiki' }, RTCRtpReceiver: null },
+    setTimeout(fn, delay) {
+      seenAdmissionTimeouts.push(delay);
+      return global.setTimeout(fn, delay);
+    },
+    Auth: { getToken: () => 'tok', getGeneration: () => 1, isVerified: () => true },
+    fetch: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => url.endsWith('/api/auth/viewer-admission') ? { admission: { ticket: 'ticket-1' } } : {},
+    }),
+    AbortController: origAbort,
+  });
+  assert.equal(pub.WebRTC.resolveOpeningTimeoutMs(), 10000);
+  assert.equal(pub.WebRTC.buildSignalingSocketOptions({ token: 't' }).timeout, 10000);
+  pub.WebRTC.startupAllowed = () => true;
+  await pub.WebRTC.requestExplicitViewerAdmission({ id: 'ep1' });
+  assert.ok(seenAdmissionTimeouts.includes(10000), `expected 10000ms admission timeout, got ${JSON.stringify(seenAdmissionTimeouts)}`);
+  // Explicit override still wins
+  pub.WebRTC.signalingConnectBudgetMs = 3500;
+  assert.equal(pub.WebRTC.resolveOpeningTimeoutMs(), 3500);
+  assert.equal(pub.WebRTC.resolveOpeningTimeoutMs(2200), 2200);
+});
